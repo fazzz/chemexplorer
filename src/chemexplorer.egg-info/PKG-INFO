@@ -1,0 +1,182 @@
+Metadata-Version: 2.4
+Name: chemexplorer
+Version: 0.1.0
+Summary: CLI-based chemoinformatics workbench for non-natural amino acids and peptide building blocks
+License: MIT
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+Requires-Dist: rdkit>=2023.9
+Requires-Dist: click>=8.1
+Provides-Extra: parquet
+Requires-Dist: pyarrow>=14; extra == "parquet"
+Provides-Extra: cluster
+Requires-Dist: scipy>=1.11; extra == "cluster"
+Requires-Dist: scikit-learn>=1.3; extra == "cluster"
+Provides-Extra: embed
+Requires-Dist: scikit-learn>=1.3; extra == "embed"
+Requires-Dist: umap-learn>=0.5; extra == "embed"
+Provides-Extra: viz
+Requires-Dist: matplotlib>=3.7; extra == "viz"
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
+
+# ChemExplorer
+
+CLI-based chemoinformatics workbench for non-natural amino acids and
+peptide building blocks, built on RDKit. See `docs/spec.md`（元仕様書）
+for the full design.
+
+## Status
+
+This is an early scaffold. Implemented so far:
+
+- **Core data model** (`chemexplorer.core.molecule`): `Molecule` (RDKit
+  `Mol` + id/name/descriptors/fingerprints/tags/metadata) and
+  `MoleculeSet` (ordered, ID-indexed collection).
+- **I/O** (`chemexplorer.core.io`): read SMILES/CSV/TSV/MOL/MOL2/SDF
+  into a `MoleculeSet`; write CSV/TSV/Parquet tables, `.smi`, and SDF.
+- **Project persistence** (`chemexplorer.core.project`): a hidden
+  `.chemexplorer/` directory in the CWD holds the current molecule set
+  (as SDF, IDs preserved) and a JSON command log, so CLI subcommands
+  can be run as separate processes and chain together
+  (`chem import` → `chem export`, etc.) per spec section 16.
+- **Descriptors** (`chemexplorer.descriptors`): all ~200 RDKit
+  descriptors via `Descriptors.CalcMolDescriptors`, plus a curated
+  `CORE_DESCRIPTORS` preset matching spec section 4's example list.
+  `chem descriptor [--core | --only ...] [--list]`.
+- **Fingerprints** (`chemexplorer.fingerprints`): Morgan, RDKit,
+  MACCS, AtomPair, TopologicalTorsion via `rdFingerprintGenerator`,
+  parametrized by radius/bit size, plus a `similarity()` helper
+  (Tanimoto/Dice) for later clustering/search modules.
+  `chem fingerprint --type morgan --radius 2 --bits 2048 [--key ...]`.
+  A project can hold several fingerprint variants side by side, keyed
+  by spec (e.g. `Morgan_r2_2048`) or a custom `--key`.
+- **Search / filtering** (`chemexplorer.search`): all seven search
+  types from spec section 6 — ID, name (substring), SMILES (exact),
+  SMARTS (substructure), descriptor (`"MW<500"`-style expressions),
+  tag (`"chirality=L"`), metadata, and similarity (against a
+  previously computed fingerprint, with type/radius/bits auto-inferred
+  from the fingerprint key name). Conditions across categories are
+  AND'ed; `--id` is OR'd internally as a whitelist.
+  `chem filter --descriptor "MW<500" --tag "chirality=L" [--dry-run]`
+  replaces the current project with the matching subset (or, with
+  `--dry-run`, just reports the match count).
+- **Recognition** (`chemexplorer.recognition`): non-natural amino-acid
+  tagging (spec section 7) via SMARTS-based rules — backbone length
+  (alpha/beta/gamma, first matching N-...-C(=O)OH chain), CIP (R/S)
+  plus a D/L heuristic at the alpha carbon (with the classic cysteine
+  sulfur-priority exception handled), nitrogen substitution
+  (primary/secondary/n_methyl/n,n_substitution), side-chain character
+  (aromatic/acidic/basic/sulfur/halogenated/ring), and functional
+  groups (amide/ester/carbamate/urea/sulfonamide). Verified against
+  PubChem reference SMILES for known natural amino acids. Documented
+  heuristic limitations are in the module docstring — this isn't a
+  full stereochemistry engine. `chem tag` writes these into each
+  molecule's tags, ready for `chem filter --tag "chirality=L"`.
+- **Clustering** (`chemexplorer.clustering`, spec section 11): Butina
+  (RDKit, similarity-threshold), Hierarchical (scipy, cut by
+  `n_clusters` or `distance_threshold`), and HDBSCAN
+  (scikit-learn, density-based, produces noise points). All three
+  work on a previously computed fingerprint and write `cluster_id`,
+  `cluster_method`, and `cluster_representative` (the per-cluster
+  medoid — a lightweight stand-in for full spec-section-12
+  representative selection) into each molecule's tags, so
+  `chem filter --tag "cluster_representative=true"` works right away.
+  Hierarchical/HDBSCAN need the optional `cluster` extra
+  (`pip install -e ".[cluster]"`); Butina doesn't.
+  `chem cluster --method butina --fp-key Morgan_r2_2048 --cutoff 0.4`
+- **Chemical space** (`chemexplorer.space`, spec section 13): PCA
+  (scikit-learn), t-SNE (scikit-learn, perplexity auto-capped for
+  small sets), and UMAP (umap-learn, n_neighbors auto-capped).
+  Feature source is either a previously computed fingerprint or a
+  list of descriptors (standardized before projection) — exactly one
+  is required. Results land in each molecule's `space_x` / `space_y`
+  / `space_method` tags (same pattern as `cluster_id`), so they're
+  already columns in `chem export`; `--output` additionally writes
+  the standalone `ID,X,Y` CSV spec section 13 describes.
+  UMAP needs the optional `embed` extra
+  (`pip install -e ".[embed]"`); PCA/t-SNE only need the `cluster`
+  extra (already needs scikit-learn).
+  `chem embed --method pca --fp-key Morgan_r2_2048 --output space.csv`
+- **Annotated chemical space plot** (`chemexplorer.space.plot`, spec
+  section 14): ties together descriptors, fingerprints, filtering,
+  clustering, representative selection, and embedding into one
+  matplotlib figure — every molecule as a point (colored by
+  `cluster_id`, from `chem cluster`) at its `chem embed` coordinates,
+  each cluster's medoid rendered as a small 2D structure image
+  (`chemexplorer.viz.draw2d`, an early piece of the future spec
+  section 9-10 `chem draw`), plus optional ID/name/cluster-ID point
+  labels. Exports to SVG/PNG/PDF. Works without clustering too
+  (falls back to a single grey "unclustered" group).
+  Needs the optional `viz` extra (`pip install -e ".[viz]"`,
+  matplotlib).
+  `chem plot space.png --label name --title "My library"`
+- **CLI** (`chem`, via `click`): `import`, `export`, `status`,
+  `descriptor`, `fingerprint`, `filter`, `tag`, `cluster`, `embed`,
+  `plot` are functional. `draw`, `view` are registered as stubs so
+  the full command surface (spec sections 8–10) is stable; each
+  lands with its backing module.
+
+Not yet implemented: chirality visualization, full `chem draw`
+(single/grid/representatives), external 3D viewer integration,
+workflow-config replay.
+
+## Install
+
+```bash
+pip install -e .
+# Parquet export needs the optional extra:
+pip install -e ".[parquet]"
+# Hierarchical/HDBSCAN clustering needs the optional extra:
+pip install -e ".[cluster]"
+# UMAP embedding needs the optional extra:
+pip install -e ".[embed]"
+# chem plot needs the optional extra:
+pip install -e ".[viz]"
+```
+
+## Quick start
+
+```bash
+chem import library.smi
+chem status
+chem export library.csv
+```
+
+## Layout
+
+```
+src/chemexplorer/
+├── core/
+│   ├── molecule.py   # Molecule, MoleculeSet
+│   ├── io.py          # readers/writers for all spec formats
+│   └── project.py     # .chemexplorer/ session persistence for the CLI
+├── descriptors/
+│   └── rdkit_descriptors.py
+├── fingerprints/
+│   └── fp.py
+├── search/
+│   └── filter.py
+├── recognition/
+│   └── amino_acid.py
+├── clustering/
+│   └── cluster.py
+├── space/
+│   ├── embed.py
+│   └── plot.py
+├── viz/
+│   └── draw2d.py       # rendering primitive; full chem draw still to come
+└── cli/
+    └── main.py        # `chem` command group
+```
+
+Planned modules (not yet present), matching the spec sections:
+full `viz/` (single/grid/representative 2D drawing, external 3D
+viewer integration), `workflow/` (saved analysis configs for replay).
+
+## Tests
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
