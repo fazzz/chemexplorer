@@ -18,8 +18,9 @@ from collections import Counter
 from pathlib import Path
 
 import click
+from rdkit import Chem
 
-from chemexplorer.core.io import ChemExplorerIOError, read_molecules, write_table, write_smiles
+from chemexplorer.core.io import ChemExplorerIOError, read_molecules, read_molecules_from_paths, write_table, write_smiles
 from chemexplorer.core.project import NoActiveProject, Project
 from chemexplorer.descriptors import (
     CORE_DESCRIPTORS,
@@ -37,7 +38,13 @@ from chemexplorer.search import FilterExpressionError, build_predicate
 from chemexplorer.recognition import annotate as annotate_recognition
 from chemexplorer.clustering import CLUSTER_METHODS, ClusteringError, cluster_butina, cluster_hdbscan, cluster_hierarchical
 from chemexplorer.space import EMBED_METHODS, EmbeddingError, embed_pca, embed_tsne, embed_umap, save_embedding_csv
-from chemexplorer.space import LABEL_CHOICES, PlottingError, plot_annotated_space
+from chemexplorer.space import (
+    LABEL_CHOICES,
+    REPRESENTATIVE_STYLE_CHOICES,
+    PlottingError,
+    plot_annotated_space,
+    save_plot_data_csv,
+)
 from chemexplorer.viz import (
     LEGEND_CHOICES,
     VIEWERS,
@@ -52,6 +59,19 @@ from chemexplorer.viz import (
     launch_viewer_on_file,
 )
 from chemexplorer.workflow import ReplayError, build_steps, replay as replay_pipeline
+from chemexplorer.standardize import STANDARDIZE_STEPS, StandardizationError, standardize_mset
+from chemexplorer.diversity import (
+    DIVERSITY_METHODS,
+    DiversitySelectionError,
+    annotate_picks,
+    pick_maxmin,
+    pick_sphere_exclusion,
+)
+from chemexplorer.scaffold import (
+    ScaffoldError,
+    annotate as annotate_scaffolds,
+    unique_scaffolds,
+)
 
 
 def _echo_error(message: str) -> None:
@@ -71,24 +91,39 @@ def chem() -> None:
 
 
 @chem.command("import")
-@click.argument("input_file", type=click.Path(exists=True, path_type=Path))
-@click.option("--format", "fmt", default=None, help="Input format override (smiles/csv/tsv/mol/mol2/sdf).")
+@click.argument("input_paths", nargs=-1, required=True,
+                 type=click.Path(exists=True, path_type=Path))
+@click.option("--format", "fmt", default=None,
+              help="Input format override (smiles/csv/tsv/mol/mol2/sdf). For a directory "
+                   "input path, also restricts the scan to that extension, e.g. "
+                   "--format mol2 to read only .mol2 files from a directory.")
 @click.option("--smiles-column", default="smiles", show_default=True, help="SMILES column name (CSV/TSV).")
 @click.option("--name-column", default="name", show_default=True, help="Name column (CSV/TSV).")
 @click.option("--id-column", default=None, help="Column to use as molecule ID (CSV/TSV).")
+@click.option("--recursive", is_flag=True,
+              help="When an input path is a directory, scan subdirectories too.")
 @click.option("--append/--replace", default=False, show_default=True,
               help="Append to the existing project, or replace it.")
-def import_cmd(input_file: Path, fmt: str | None, smiles_column: str,
-               name_column: str, id_column: str | None, append: bool) -> None:
-    """Import molecules from INPUT_FILE into the current project."""
+def import_cmd(input_paths: tuple[Path, ...], fmt: str | None, smiles_column: str,
+               name_column: str, id_column: str | None, recursive: bool, append: bool) -> None:
+    """Import molecules from one or more INPUT_PATHS into the current project.
+
+    Each path can be a file or a directory. A directory is expanded to
+    every file inside matching a recognized structure extension
+    (SMILES/CSV/TSV/MOL/MOL2/SDF; narrow it with --format) — this is
+    how to import a "one molecule per file" dataset, e.g. a folder of
+    separate .mol2 files, since MOL/MOL2 hold exactly one molecule
+    each and have no multi-record format the way SDF does.
+    """
     project = Project()
     try:
-        new_set = read_molecules(
-            input_file,
+        new_set = read_molecules_from_paths(
+            list(input_paths),
             fmt=fmt,
             smiles_column=smiles_column,
             name_column=name_column,
             id_column=id_column,
+            recursive=recursive,
         )
     except ChemExplorerIOError as exc:
         _echo_error(str(exc))
@@ -105,10 +140,12 @@ def import_cmd(input_file: Path, fmt: str | None, smiles_column: str,
 
     project.save(mset)
     project.log_command("import", {
-        "input_file": str(input_file), "format": fmt, "append": append,
+        "input_files": [str(p) for p in input_paths], "format": fmt, "append": append,
         "smiles_column": smiles_column, "name_column": name_column, "id_column": id_column,
+        "recursive": recursive,
     })
-    click.echo(f"Imported {len(new_set)} molecule(s) from {input_file}. "
+    sources = ", ".join(str(p) for p in input_paths)
+    click.echo(f"Imported {len(new_set)} molecule(s) from {sources}. "
                f"Project now has {len(mset)} molecule(s).")
 
 
@@ -159,6 +196,48 @@ def status_cmd() -> None:
     click.echo(f"Commands run: {len(log)}")
     for entry in log[-5:]:
         click.echo(f"  - [{entry['timestamp']}] {entry['command']} {entry['params']}")
+
+
+@chem.command("standardize")
+@click.option("--no-desalt", is_flag=True, help="Skip keeping only the largest fragment.")
+@click.option("--no-normalize", is_flag=True, help="Skip functional-group/charge normalization.")
+@click.option("--no-reionize", is_flag=True, help="Skip reionization (strongest acid keeps the charge).")
+@click.option("--no-uncharge", is_flag=True, help="Skip neutralizing removable charges.")
+@click.option("--tautomer", is_flag=True,
+              help="Also canonicalize to a single tautomer (off by default: slower, and "
+                   "'the' canonical tautomer is a judgment call).")
+def standardize_cmd(no_desalt: bool, no_normalize: bool, no_reionize: bool,
+                     no_uncharge: bool, tautomer: bool) -> None:
+    """Standardize every molecule in the current project (desalt,
+    normalize, reionize, uncharge; tautomer canonicalization is
+    opt-in via --tautomer). Run this before 'chem descriptor'/'chem
+    fingerprint' so similarity comparisons aren't thrown off by
+    salts, counter-ions, or inconsistent charge states.
+    """
+    project = Project()
+    try:
+        mset = project.load()
+    except NoActiveProject as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    try:
+        n_changed = standardize_mset(
+            mset,
+            desalt=not no_desalt, normalize=not no_normalize,
+            reionize=not no_reionize, uncharge=not no_uncharge,
+            canonical_tautomer=tautomer,
+        )
+    except StandardizationError as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    project.save(mset)
+    project.log_command("standardize", {
+        "no_desalt": no_desalt, "no_normalize": no_normalize, "no_reionize": no_reionize,
+        "no_uncharge": no_uncharge, "tautomer": tautomer,
+    })
+    click.echo(f"Standardized {len(mset)} molecule(s); {n_changed} structure(s) changed.")
 
 
 @chem.command("descriptor")
@@ -334,6 +413,34 @@ def tag_cmd(no_overwrite: bool) -> None:
     click.echo(f"  chirality:  {dict(chirality_counts)}")
 
 
+@chem.command("scaffold")
+@click.option("--generic", is_flag=True,
+              help="Group by generic (skeleton-only, all-carbon/all-single-bond) scaffold "
+                   "instead of the standard Bemis-Murcko scaffold.")
+def scaffold_cmd(generic: bool) -> None:
+    """Extract Bemis-Murcko scaffolds for every molecule in the current project."""
+    project = Project()
+    try:
+        mset = project.load()
+    except NoActiveProject as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    try:
+        n_scaffolds = annotate_scaffolds(mset, use_generic=generic)
+    except ScaffoldError as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    project.save(mset)
+    project.log_command("scaffold", {"generic": generic})
+
+    click.echo(f"Found {n_scaffolds} distinct scaffold(s) among {len(mset)} molecule(s).")
+    click.echo("Top scaffolds:")
+    for smiles, count, _ in unique_scaffolds(mset, use_generic=generic)[:5]:
+        click.echo(f"  {count:>4}  {smiles or '(no ring system)'}")
+
+
 @chem.command("cluster")
 @click.option("--method", default="butina", show_default=True,
               type=click.Choice(CLUSTER_METHODS, case_sensitive=False), help="Clustering algorithm.")
@@ -384,6 +491,54 @@ def cluster_cmd(method: str, fp_key: str, cutoff: float, n_clusters: int | None,
     n_noise = sum(1 for m in mset if m.tags.get("cluster_id") == "-1")
     noise_note = f" ({n_noise} noise point(s))" if n_noise else ""
     click.echo(f"Found {n_found} cluster(s) among {len(mset)} molecule(s) via {method}{noise_note}.")
+
+
+@chem.command("diversity")
+@click.option("--method", default="maxmin", show_default=True,
+              type=click.Choice(DIVERSITY_METHODS, case_sensitive=False), help="Selection algorithm.")
+@click.option("--fp-key", required=True, help="Fingerprint key to select on.")
+@click.option("--n", "n_picks", default=None, type=int,
+              help="Number of molecules to pick (required for --method maxmin).")
+@click.option("--radius", default=None, type=float,
+              help="Exclusion radius (required for --method sphere-exclusion).")
+@click.option("--metric", default="tanimoto", show_default=True,
+              type=click.Choice(["tanimoto", "dice"]), help="Similarity metric (sphere-exclusion only).")
+@click.option("--seed", default=42, show_default=True, help="Random seed (maxmin only).")
+def diversity_cmd(method: str, fp_key: str, n_picks: int | None, radius: float | None,
+                   metric: str, seed: int) -> None:
+    """Pick a diverse subset of the current project on a previously
+    computed fingerprint (MaxMin or sphere exclusion), tagging each
+    molecule with diversity_selected=true/false.
+    """
+    project = Project()
+    try:
+        mset = project.load()
+    except NoActiveProject as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    try:
+        if method == "maxmin":
+            if n_picks is None:
+                _echo_error("--n is required for --method maxmin.")
+                raise SystemExit(2)
+            picks = pick_maxmin(mset, fp_key, n_picks, seed=seed)
+        else:
+            if radius is None:
+                _echo_error("--radius is required for --method sphere-exclusion.")
+                raise SystemExit(2)
+            picks = pick_sphere_exclusion(mset, fp_key, radius, metric=metric)
+        annotate_picks(mset, picks, method=method)
+    except DiversitySelectionError as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    project.save(mset)
+    project.log_command("diversity", {
+        "method": method, "fp_key": fp_key, "n_picks": n_picks, "radius": radius,
+        "metric": metric, "seed": seed,
+    })
+    click.echo(f"Selected {len(picks)} diverse molecule(s) out of {len(mset)} via {method}.")
 
 
 @chem.command("embed")
@@ -445,13 +600,21 @@ def embed_cmd(method: str, fp_key: str | None, descriptor_names: str | None, per
               help="Text label to draw next to each point.")
 @click.option("--no-representatives", is_flag=True,
               help="Skip overlaying representative-structure images (see 'chem cluster').")
+@click.option("--representative-style", default="overlay", show_default=True,
+              type=click.Choice(REPRESENTATIVE_STYLE_CHOICES, case_sensitive=False),
+              help="'overlay' centers each structure on its point; 'leader' pushes structures "
+                   "out around the plot's edge with a line back to the point, to reduce clutter.")
 @click.option("--image-size", default=120, show_default=True, help="Representative structure image size (px, square).")
 @click.option("--width", default=10.0, show_default=True, help="Figure width (inches).")
 @click.option("--height", default=8.0, show_default=True, help="Figure height (inches).")
 @click.option("--dpi", default=150, show_default=True, help="Figure resolution.")
 @click.option("--title", default=None, help="Plot title.")
-def plot_cmd(output_file: Path, label: str, no_representatives: bool, image_size: int,
-             width: float, height: float, dpi: int, title: str | None) -> None:
+@click.option("--data-output", "data_output", type=click.Path(path_type=Path), default=None,
+              help="Also write the plot's raw data (id, name, x, y, cluster_id, "
+                   "cluster_representative) as CSV, to restyle/replot elsewhere.")
+def plot_cmd(output_file: Path, label: str, no_representatives: bool, representative_style: str,
+             image_size: int, width: float, height: float, dpi: int, title: str | None,
+             data_output: Path | None) -> None:
     """Render the annotated chemical space plot (spec section 14) to
     OUTPUT_FILE (.svg/.png/.pdf). Requires 'chem embed' to have been
     run first; uses 'chem cluster' results (coloring + representative
@@ -469,21 +632,26 @@ def plot_cmd(output_file: Path, label: str, no_representatives: bool, image_size
             mset, output_file,
             label=label,
             show_representatives=not no_representatives,
+            representative_style=representative_style,
             representative_image_px=image_size,
             figsize=(width, height),
             dpi=dpi,
             title=title,
         )
+        if data_output is not None:
+            save_plot_data_csv(mset, data_output)
     except PlottingError as exc:
         _echo_error(str(exc))
         raise SystemExit(1)
 
     project.log_command("plot", {
         "output_file": str(output_file), "label": label,
-        "show_representatives": not no_representatives, "image_size": image_size,
-        "width": width, "height": height, "dpi": dpi, "title": title,
+        "show_representatives": not no_representatives, "representative_style": representative_style,
+        "image_size": image_size, "width": width, "height": height, "dpi": dpi, "title": title,
+        "data_output": str(data_output) if data_output else None,
     })
-    click.echo(f"Wrote annotated chemical space plot to {output_file}.")
+    suffix = f" (data: {data_output})" if data_output else ""
+    click.echo(f"Wrote annotated chemical space plot to {output_file}{suffix}.")
 
 
 @chem.group("draw")
@@ -598,6 +766,53 @@ def draw_representatives_cmd(output_file: Path, legend: str, cols: int, cell_siz
         "legend": legend, "cols": cols, "cell_size": cell_size, "output_file": str(output_file),
     })
     click.echo(f"Wrote {n_reps} representative structure(s) to {output_file}.")
+
+
+@draw_group.command("scaffolds")
+@click.argument("output_file", type=click.Path(path_type=Path))
+@click.option("--generic", is_flag=True,
+              help="Draw generic (skeleton-only) scaffolds instead of standard Bemis-Murcko scaffolds "
+                   "(must match whatever 'chem scaffold' was run with).")
+@click.option("--top", "top_n", default=20, show_default=True,
+              help="How many of the most common scaffolds to draw.")
+@click.option("--cols", default=4, show_default=True, help="Scaffolds per row.")
+@click.option("--cell-size", default=200, show_default=True, help="Per-scaffold cell size in pixels (square).")
+def draw_scaffolds_cmd(output_file: Path, generic: bool, top_n: int, cols: int, cell_size: int) -> None:
+    """Render a grid of the most common Murcko scaffolds (see 'chem
+    scaffold') to OUTPUT_FILE (.svg/.png/.pdf), each labeled with its
+    member count."""
+    project = Project()
+    try:
+        mset = project.load()
+    except NoActiveProject as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    try:
+        groups = unique_scaffolds(mset, use_generic=generic)
+    except ScaffoldError as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    top = groups[:top_n]
+    if not top:
+        _echo_error("No scaffolds to draw.")
+        raise SystemExit(1)
+
+    mols = [Chem.MolFromSmiles(smiles) for smiles, _, _ in top]
+    legends = [f"n={count}" for _, count, _ in top]
+
+    try:
+        draw_grid(mols, output_file, legends=legends, mols_per_row=cols, cell_size=(cell_size, cell_size))
+    except DrawingError as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    project.log_command("draw scaffolds", {
+        "generic": generic, "top_n": top_n, "cols": cols, "cell_size": cell_size,
+        "output_file": str(output_file),
+    })
+    click.echo(f"Wrote {len(top)} scaffold(s) to {output_file}.")
 
 
 @chem.command("view")

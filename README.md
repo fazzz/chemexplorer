@@ -6,18 +6,38 @@ for the full design.
 
 ## Status
 
-Every command and every spec section (1–16) is implemented.
+Every command and every spec section (1–16) is implemented, plus three
+additions beyond the original spec: structure standardization,
+Murcko scaffold extraction, and diversity selection (see below).
 
 - **Core data model** (`chemexplorer.core.molecule`): `Molecule` (RDKit
   `Mol` + id/name/descriptors/fingerprints/tags/metadata) and
   `MoleculeSet` (ordered, ID-indexed collection).
 - **I/O** (`chemexplorer.core.io`): read SMILES/CSV/TSV/MOL/MOL2/SDF
   into a `MoleculeSet`; write CSV/TSV/Parquet tables, `.smi`, and SDF.
+  `.smi` files auto-detect per line whether it's `SMILES name` or
+  `name SMILES` (both conventions are in the wild). `chem import`
+  takes one or more paths, and a directory is expanded to every
+  matching file inside (sorted by name) — the way to import a
+  "one molecule per file" dataset, e.g. a folder of separate `.mol2`
+  files, since MOL/MOL2 have no multi-record format the way SDF does;
+  `--format` restricts a directory scan to one extension, `--recursive`
+  scans subdirectories too.
 - **Project persistence** (`chemexplorer.core.project`): a hidden
   `.chemexplorer/` directory in the CWD holds the current molecule set
   (as SDF, IDs preserved) and a JSON command log, so CLI subcommands
   can be run as separate processes and chain together
   (`chem import` → `chem export`, etc.) per spec section 16.
+- **Standardization** (`chemexplorer.standardize`; not part of the
+  original spec, added afterward): desalt (largest fragment),
+  functional-group/charge normalization, reionization, and uncharging
+  via RDKit's `MolStandardize`, plus optional canonical-tautomer
+  selection. This is the fix for similarity comparisons being thrown
+  off by salts, counter-ions, or inconsistent charge/tautomer states —
+  run `chem standardize` before `chem descriptor`/`chem fingerprint`.
+  Changed molecules keep their original SMILES in
+  `metadata['original_smiles']`.
+  `chem standardize [--no-desalt] [--no-normalize] [--no-reionize] [--no-uncharge] [--tautomer]`
 - **Descriptors** (`chemexplorer.descriptors`): all ~200 RDKit
   descriptors via `Descriptors.CalcMolDescriptors`, plus a curated
   `CORE_DESCRIPTORS` preset matching spec section 4's example list.
@@ -51,6 +71,24 @@ Every command and every spec section (1–16) is implemented.
   heuristic limitations are in the module docstring — this isn't a
   full stereochemistry engine. `chem tag` writes these into each
   molecule's tags, ready for `chem filter --tag "chirality=L"`.
+- **Scaffold extraction** (`chemexplorer.scaffold`; not part of the
+  original spec, added afterward): Bemis-Murcko scaffolds (rings +
+  linkers, side chains stripped) and generic (skeleton-only,
+  all-carbon/all-single-bond) scaffolds via RDKit's
+  `Chem.Scaffolds.MurckoScaffold`, answering the "why are these
+  similar" question fingerprint/Tanimoto similarity alone doesn't —
+  two molecules sharing a scaffold are "the same series" in the usual
+  medicinal-chemistry sense. Writes `murcko_scaffold` and
+  `murcko_scaffold_generic` (always both), plus `scaffold_id`
+  (rank-ordered by frequency, like `cluster_id`) and
+  `scaffold_representative` against whichever level `--generic`
+  selects, so `chem filter --tag "scaffold_id=0"` works right away.
+  `chem draw scaffolds` renders the most common scaffolds themselves
+  (not their parent molecules) as a labeled grid.
+  ```
+  chem scaffold [--generic]
+  chem draw scaffolds scaffolds.png --top 20 [--generic]
+  ```
 - **Clustering** (`chemexplorer.clustering`, spec section 11): Butina
   (RDKit, similarity-threshold), Hierarchical (scipy, cut by
   `n_clusters` or `distance_threshold`), and HDBSCAN
@@ -63,6 +101,21 @@ Every command and every spec section (1–16) is implemented.
   Hierarchical/HDBSCAN need the optional `cluster` extra
   (`pip install -e ".[cluster]"`); Butina doesn't.
   `chem cluster --method butina --fp-key Morgan_r2_2048 --cutoff 0.4`
+- **Diversity selection** (`chemexplorer.diversity`; not part of the
+  original spec, added afterward): MaxMin
+  (`rdkit.SimDivFilters.MaxMinPicker` — pick exactly N maximally
+  spread-out molecules) and sphere exclusion (greedily pick a
+  molecule, exclude every other molecule within a radius of it,
+  repeat — the pick count isn't fixed up front). Both work on a
+  previously computed fingerprint and write `diversity_selected`
+  (`true`/`false`) and `diversity_method` tags, so
+  `chem filter --tag "diversity_selected=true"` works right away.
+  This is the complement to `chem cluster`'s medoid selection: picking
+  a diverse subset directly, without clustering first.
+  ```
+  chem diversity --method maxmin --fp-key Morgan_r2_2048 --n 50
+  chem diversity --method sphere-exclusion --fp-key Morgan_r2_2048 --radius 0.4
+  ```
 - **Chemical space** (`chemexplorer.space`, spec section 13): PCA
   (scikit-learn), t-SNE (scikit-learn, perplexity auto-capped for
   small sets), and UMAP (umap-learn, n_neighbors auto-capped).
@@ -82,13 +135,23 @@ Every command and every spec section (1–16) is implemented.
   matplotlib figure — every molecule as a point (colored by
   `cluster_id`, from `chem cluster`) at its `chem embed` coordinates,
   each cluster's medoid rendered as a small 2D structure image
-  (`chemexplorer.viz.draw2d`, an early piece of the future spec
-  section 9-10 `chem draw`), plus optional ID/name/cluster-ID point
+  (`chemexplorer.viz.draw2d`), plus optional ID/name/cluster-ID point
   labels. Exports to SVG/PNG/PDF. Works without clustering too
   (falls back to a single grey "unclustered" group).
+  `--representative-style overlay` (default) centers each structure
+  image on its point; `--representative-style leader` pushes images
+  out around the plot's perimeter instead, each connected back to its
+  point by a thin line — use this when `overlay` gets too crowded.
+  `--data-output raw.csv` also writes the plot's underlying data (id,
+  name, x, y, cluster_id, cluster_representative) as plain CSV, for
+  restyling or replotting the same chemical space elsewhere.
   Needs the optional `viz` extra (`pip install -e ".[viz]"`,
   matplotlib).
-  `chem plot space.png --label name --title "My library"`
+  ```
+  chem plot space.png --label name --title "My library"
+  chem plot space.png --representative-style leader
+  chem plot space.png --data-output space_data.csv
+  ```
 - **2D drawing** (`chemexplorer.viz`, spec sections 9-10): single
   molecule, molecule grid, and representative-structure grid (drawing
   only molecules tagged `cluster_representative=true` by
@@ -138,10 +201,11 @@ Every command and every spec section (1–16) is implemented.
   chem replay --dry-run
   chem replay --into /path/to/fresh/project
   ```
-- **CLI** (`chem`, via `click`): every command from the spec is now
-  implemented — `import`, `export`, `status`, `descriptor`,
-  `fingerprint`, `filter`, `tag`, `cluster`, `embed`, `plot`, `draw`
-  (`single`/`grid`/`representatives`), `view`, `replay`.
+- **CLI** (`chem`, via `click`): every command from the spec, plus
+  `standardize`, `scaffold`, and `diversity` — `import`, `export`,
+  `status`, `standardize`, `descriptor`, `fingerprint`, `filter`,
+  `tag`, `scaffold`, `cluster`, `diversity`, `embed`, `plot`, `draw`
+  (`single`/`grid`/`representatives`/`scaffolds`), `view`, `replay`.
 
 ## Install
 
@@ -175,6 +239,8 @@ src/chemexplorer/
 │   ├── molecule.py   # Molecule, MoleculeSet
 │   ├── io.py          # readers/writers for all spec formats
 │   └── project.py     # .chemexplorer/ session persistence for the CLI
+├── standardize/
+│   └── standardize.py # desalt/normalize/reionize/uncharge/tautomer
 ├── descriptors/
 │   └── rdkit_descriptors.py
 ├── fingerprints/
@@ -183,8 +249,12 @@ src/chemexplorer/
 │   └── filter.py
 ├── recognition/
 │   └── amino_acid.py
+├── scaffold/
+│   └── murcko.py       # Bemis-Murcko + generic scaffold extraction
 ├── clustering/
 │   └── cluster.py
+├── diversity/
+│   └── pick.py         # MaxMin / sphere exclusion
 ├── space/
 │   ├── embed.py
 │   └── plot.py

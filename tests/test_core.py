@@ -6,6 +6,7 @@ from rdkit import Chem
 from chemexplorer.core.io import (
     ChemExplorerIOError,
     read_molecules,
+    read_molecules_from_paths,
     write_sdf,
     write_smiles,
     write_table,
@@ -72,6 +73,33 @@ def test_read_smiles_file(tmp_path: Path):
     assert len(mset) == 3
     names = {m.name for m in mset}
     assert names == {"ethanol", "acetic_acid", "propane"}
+
+
+def test_read_smiles_file_name_first_order(tmp_path: Path):
+    # "name SMILES" order should be auto-detected, not just "SMILES name"
+    p = tmp_path / "mols.smi"
+    p.write_text("ethanol CCO\nacetic_acid CC(=O)O\npropane CCC\n")
+    mset = read_molecules(p)
+    assert len(mset) == 3
+    by_name = {m.name: m.smiles for m in mset}
+    assert by_name["ethanol"] == Chem.MolToSmiles(Chem.MolFromSmiles("CCO"))
+
+
+def test_read_smiles_file_mixed_order(tmp_path: Path):
+    # each line can independently be either order
+    p = tmp_path / "mols.smi"
+    p.write_text("CCO ethanol\npropane CCC\n")
+    mset = read_molecules(p)
+    names = {m.name for m in mset}
+    assert names == {"ethanol", "propane"}
+
+
+def test_read_smiles_file_smiles_only_no_name(tmp_path: Path):
+    p = tmp_path / "mols.smi"
+    p.write_text("CCO\nCCC\n")
+    mset = read_molecules(p)
+    assert len(mset) == 2
+    assert all(m.name is None for m in mset)
 
 
 def test_read_smiles_file_bad_smiles_raises(tmp_path: Path):
@@ -175,3 +203,78 @@ def test_empty_moleculeset_sdf_roundtrip(tmp_path: Path):
 
     reloaded = read_molecules(sdf_path)
     assert len(reloaded) == 0
+
+
+# ---------------------------------------------------------------------------
+# read_molecules_from_paths: multiple files and directories
+# ---------------------------------------------------------------------------
+
+
+def test_read_multiple_smi_files_combined(tmp_path: Path):
+    p1 = tmp_path / "a.smi"
+    p1.write_text("CCO ethanol\n")
+    p2 = tmp_path / "b.smi"
+    p2.write_text("CCC propane\n")
+    mset = read_molecules_from_paths([p1, p2])
+    assert len(mset) == 2
+    assert {m.name for m in mset} == {"ethanol", "propane"}
+
+
+def test_read_directory_of_mol_files(tmp_path: Path):
+    directory = tmp_path / "structures"
+    directory.mkdir()
+    for i, smiles in enumerate(["CCO", "CCC", "CCN"]):
+        mol = Chem.MolFromSmiles(smiles)
+        Chem.MolToMolFile(mol, str(directory / f"compound_{i}.mol"))
+
+    mset = read_molecules_from_paths([directory])
+    assert len(mset) == 3
+    # MOL files with no internal name fall back to the filename
+    assert {m.name for m in mset} == {"compound_0", "compound_1", "compound_2"}
+
+
+def test_read_directory_restricted_by_format(tmp_path: Path):
+    directory = tmp_path / "mixed"
+    directory.mkdir()
+    mol = Chem.MolFromSmiles("CCO")
+    Chem.MolToMolFile(mol, str(directory / "one.mol"))
+    (directory / "notes.txt").write_text("not a structure file")
+    (directory / "extra.smi").write_text("CCC propane\n")
+
+    # fmt='mol' should only pick up the .mol file, ignoring .smi and .txt
+    mset = read_molecules_from_paths([directory], fmt="mol")
+    assert len(mset) == 1
+    assert mset[0].name == "one"
+
+
+def test_read_directory_recursive(tmp_path: Path):
+    directory = tmp_path / "nested"
+    (directory / "sub").mkdir(parents=True)
+    (directory / "top.smi").write_text("CCO top_mol\n")
+    (directory / "sub" / "deep.smi").write_text("CCC deep_mol\n")
+
+    non_recursive = read_molecules_from_paths([directory])
+    assert len(non_recursive) == 1
+
+    recursive = read_molecules_from_paths([directory], recursive=True)
+    assert len(recursive) == 2
+    assert {m.name for m in recursive} == {"top_mol", "deep_mol"}
+
+
+def test_read_empty_directory_raises(tmp_path: Path):
+    directory = tmp_path / "empty_dir"
+    directory.mkdir()
+    with pytest.raises(ChemExplorerIOError):
+        read_molecules_from_paths([directory])
+
+
+def test_read_mix_of_file_and_directory(tmp_path: Path):
+    single_file = tmp_path / "single.smi"
+    single_file.write_text("CCO ethanol\n")
+    directory = tmp_path / "dir"
+    directory.mkdir()
+    (directory / "in_dir.smi").write_text("CCC propane\n")
+
+    mset = read_molecules_from_paths([single_file, directory])
+    assert len(mset) == 2
+    assert {m.name for m in mset} == {"ethanol", "propane"}

@@ -5,8 +5,8 @@ from chemexplorer.workflow import ReplayError, build_steps
 
 def test_build_steps_import():
     entries = [{"command": "import", "params": {
-        "input_file": "lib.smi", "format": None, "append": False,
-        "smiles_column": "smiles", "name_column": "name", "id_column": None,
+        "input_files": ["lib.smi"], "format": None, "append": False,
+        "smiles_column": "smiles", "name_column": "name", "id_column": None, "recursive": False,
     }}]
     steps = build_steps(entries)
     assert steps[0].argv == [
@@ -14,10 +14,30 @@ def test_build_steps_import():
     ]
 
 
+def test_build_steps_import_multiple_paths_and_recursive():
+    entries = [{"command": "import", "params": {
+        "input_files": ["a.smi", "structures_dir"], "format": None, "append": False,
+        "smiles_column": "smiles", "name_column": "name", "id_column": None, "recursive": True,
+    }}]
+    argv = build_steps(entries)[0].argv
+    assert argv[:3] == ["import", "a.smi", "structures_dir"]
+    assert "--recursive" in argv
+
+
+def test_build_steps_import_backward_compat_single_input_file():
+    # older logs used a singular 'input_file' key before multi-path import existed
+    entries = [{"command": "import", "params": {
+        "input_file": "lib.smi", "format": None, "append": False,
+        "smiles_column": "smiles", "name_column": "name", "id_column": None,
+    }}]
+    argv = build_steps(entries)[0].argv
+    assert argv[:2] == ["import", "lib.smi"]
+
+
 def test_build_steps_import_append_and_format():
     entries = [{"command": "import", "params": {
-        "input_file": "more.csv", "format": "csv", "append": True,
-        "smiles_column": "smi", "name_column": "nm", "id_column": "id",
+        "input_files": ["more.csv"], "format": "csv", "append": True,
+        "smiles_column": "smi", "name_column": "nm", "id_column": "id", "recursive": False,
     }}]
     steps = build_steps(entries)
     argv = steps[0].argv
@@ -31,6 +51,27 @@ def test_build_steps_export():
     entries = [{"command": "export", "params": {"output_file": "out.csv", "format": "csv"}}]
     steps = build_steps(entries)
     assert steps[0].argv == ["export", "out.csv", "--format", "csv"]
+
+
+def test_build_steps_standardize_defaults():
+    entries = [{"command": "standardize", "params": {
+        "no_desalt": False, "no_normalize": False, "no_reionize": False,
+        "no_uncharge": False, "tautomer": False,
+    }}]
+    steps = build_steps(entries)
+    assert steps[0].argv == ["standardize"]
+
+
+def test_build_steps_standardize_all_flags():
+    entries = [{"command": "standardize", "params": {
+        "no_desalt": True, "no_normalize": True, "no_reionize": True,
+        "no_uncharge": True, "tautomer": True,
+    }}]
+    argv = build_steps(entries)[0].argv
+    assert set(argv) == {
+        "standardize", "--no-desalt", "--no-normalize", "--no-reionize",
+        "--no-uncharge", "--tautomer",
+    }
 
 
 def test_build_steps_descriptor_core():
@@ -102,6 +143,28 @@ def test_build_steps_cluster_n_clusters_vs_cutoff():
     assert "--n-clusters" in argv2 and "3" in argv2
 
 
+def test_build_steps_diversity_maxmin():
+    entries = [{"command": "diversity", "params": {
+        "method": "maxmin", "fp_key": "Morgan_r2_2048", "n_picks": 50, "radius": None,
+        "metric": "tanimoto", "seed": 42,
+    }}]
+    argv = build_steps(entries)[0].argv
+    assert argv[:2] == ["diversity", "--method"]
+    assert "--n" in argv and "50" in argv
+    assert "--radius" not in argv
+
+
+def test_build_steps_diversity_sphere_exclusion():
+    entries = [{"command": "diversity", "params": {
+        "method": "sphere-exclusion", "fp_key": "Morgan_r2_2048", "n_picks": None, "radius": 0.4,
+        "metric": "dice", "seed": 42,
+    }}]
+    argv = build_steps(entries)[0].argv
+    assert "--radius" in argv and "0.4" in argv
+    assert "--n" not in argv
+    assert "--metric" in argv and "dice" in argv
+
+
 def test_build_steps_embed():
     entries = [{"command": "embed", "params": {
         "method": "pca", "fp_key": "Morgan_r2_2048", "descriptors": None,
@@ -117,13 +180,17 @@ def test_build_steps_embed():
 def test_build_steps_plot():
     entries = [{"command": "plot", "params": {
         "output_file": "space.png", "label": "name", "show_representatives": False,
+        "representative_style": "leader",
         "image_size": 120, "width": 10.0, "height": 8.0, "dpi": 150, "title": "My plot",
+        "data_output": "space_data.csv",
     }}]
     steps = build_steps(entries)
     argv = steps[0].argv
     assert argv[:2] == ["plot", "space.png"]
     assert "--no-representatives" in argv
+    assert "--representative-style" in argv and "leader" in argv
     assert "--title" in argv and "My plot" in argv
+    assert "--data-output" in argv and "space_data.csv" in argv
 
 
 def test_build_steps_draw_single():
@@ -151,6 +218,26 @@ def test_build_steps_draw_representatives():
     }}]
     steps = build_steps(entries)
     assert steps[0].argv[:2] == ["draw", "representatives"]
+
+
+def test_build_steps_scaffold():
+    entries = [{"command": "scaffold", "params": {"generic": False}}]
+    steps = build_steps(entries)
+    assert steps[0].argv == ["scaffold"]
+
+    entries_generic = [{"command": "scaffold", "params": {"generic": True}}]
+    steps_generic = build_steps(entries_generic)
+    assert steps_generic[0].argv == ["scaffold", "--generic"]
+
+
+def test_build_steps_draw_scaffolds():
+    entries = [{"command": "draw scaffolds", "params": {
+        "generic": True, "top_n": 10, "cols": 5, "cell_size": 150, "output_file": "scaffolds.png",
+    }}]
+    argv = build_steps(entries)[0].argv
+    assert argv[:3] == ["draw", "scaffolds", "scaffolds.png"]
+    assert "--top" in argv and "10" in argv
+    assert "--generic" in argv
 
 
 def test_build_steps_unknown_command_raises():

@@ -6,7 +6,13 @@ from chemexplorer.space.embed import (
     embed_umap,
     save_embedding_csv,
 )
-from chemexplorer.space.plot import LABEL_CHOICES, PlottingError, plot_annotated_space
+from chemexplorer.space.plot import (
+    LABEL_CHOICES,
+    REPRESENTATIVE_STYLE_CHOICES,
+    PlottingError,
+    plot_annotated_space,
+    save_plot_data_csv,
+)
 
 __all__ = [
     "EMBED_METHODS",
@@ -16,6 +22,8 @@ __all__ = [
     "embed_umap",
     "save_embedding_csv",
     "LABEL_CHOICES",
+    "REPRESENTATIVE_STYLE_CHOICES",
     "PlottingError",
     "plot_annotated_space",
+    "save_plot_data_csv",
 ]

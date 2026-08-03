@@ -64,11 +64,16 @@ def _multi_opt(flag: str, values: list | None) -> list[str]:
 
 
 def _argv_import(p: dict) -> list[str]:
-    argv = ["import", p["input_file"]]
+    input_files = p.get("input_files")
+    if input_files is None:  # backward compat with logs from before multi-path import
+        input_files = [p["input_file"]] if p.get("input_file") else []
+    argv = ["import"] + list(input_files)
     argv += _opt("format", p.get("format"))
     argv += _opt("smiles-column", p.get("smiles_column"))
     argv += _opt("name-column", p.get("name_column"))
     argv += _opt("id-column", p.get("id_column"))
+    if p.get("recursive"):
+        argv += ["--recursive"]
     argv += ["--append"] if p.get("append") else ["--replace"]
     return argv
 
@@ -119,6 +124,46 @@ def _argv_tag(p: dict) -> list[str]:
     return argv
 
 
+def _argv_standardize(p: dict) -> list[str]:
+    argv = ["standardize"]
+    if p.get("no_desalt"):
+        argv += ["--no-desalt"]
+    if p.get("no_normalize"):
+        argv += ["--no-normalize"]
+    if p.get("no_reionize"):
+        argv += ["--no-reionize"]
+    if p.get("no_uncharge"):
+        argv += ["--no-uncharge"]
+    if p.get("tautomer"):
+        argv += ["--tautomer"]
+    return argv
+
+
+def _argv_diversity(p: dict) -> list[str]:
+    argv = ["diversity", "--method", p["method"], "--fp-key", p["fp_key"], "--metric", p["metric"],
+            "--seed", str(p["seed"])]
+    if p.get("n_picks") is not None:
+        argv += ["--n", str(p["n_picks"])]
+    if p.get("radius") is not None:
+        argv += ["--radius", str(p["radius"])]
+    return argv
+
+
+def _argv_scaffold(p: dict) -> list[str]:
+    argv = ["scaffold"]
+    if p.get("generic"):
+        argv += ["--generic"]
+    return argv
+
+
+def _argv_draw_scaffolds(p: dict) -> list[str]:
+    argv = ["draw", "scaffolds", p["output_file"], "--top", str(p["top_n"]),
+            "--cols", str(p["cols"]), "--cell-size", str(p["cell_size"])]
+    if p.get("generic"):
+        argv += ["--generic"]
+    return argv
+
+
 def _argv_cluster(p: dict) -> list[str]:
     argv = ["cluster", "--method", p["method"], "--fp-key", p["fp_key"], "--metric", p["metric"]]
     if p.get("n_clusters"):
@@ -141,11 +186,13 @@ def _argv_embed(p: dict) -> list[str]:
 
 def _argv_plot(p: dict) -> list[str]:
     argv = ["plot", p["output_file"], "--label", p["label"],
+            "--representative-style", p.get("representative_style", "overlay"),
             "--image-size", str(p["image_size"]), "--width", str(p["width"]),
             "--height", str(p["height"]), "--dpi", str(p["dpi"])]
     if not p.get("show_representatives", True):
         argv += ["--no-representatives"]
     argv += _opt("title", p.get("title"))
+    argv += _opt("data-output", p.get("data_output"))
     return argv
 
 
@@ -169,16 +216,20 @@ def _argv_draw_representatives(p: dict) -> list[str]:
 _ARGV_BUILDERS = {
     "import": _argv_import,
     "export": _argv_export,
+    "standardize": _argv_standardize,
     "descriptor": _argv_descriptor,
     "fingerprint": _argv_fingerprint,
     "filter": _argv_filter,
     "tag": _argv_tag,
+    "scaffold": _argv_scaffold,
     "cluster": _argv_cluster,
+    "diversity": _argv_diversity,
     "embed": _argv_embed,
     "plot": _argv_plot,
     "draw single": _argv_draw_single,
     "draw grid": _argv_draw_grid,
     "draw representatives": _argv_draw_representatives,
+    "draw scaffolds": _argv_draw_scaffolds,
 }
 
 

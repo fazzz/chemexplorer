@@ -17,7 +17,7 @@ import csv
 from pathlib import Path
 from typing import Any
 
-from rdkit import Chem, DataStructs
+from rdkit import Chem, DataStructs, rdBase
 
 from chemexplorer.core.molecule import Molecule, MoleculeSet
 
@@ -112,8 +112,101 @@ def read_molecules(
     raise ChemExplorerIOError(f"Unhandled format '{detected}'")  # pragma: no cover
 
 
+def read_molecules_from_paths(
+    paths: list[str | Path],
+    fmt: str | None = None,
+    *,
+    smiles_column: str = "smiles",
+    name_column: str | None = "name",
+    id_column: str | None = None,
+    recursive: bool = False,
+) -> MoleculeSet:
+    """Read molecules from one or more files and/or directories,
+    combining them into a single :class:`MoleculeSet` in the order
+    given.
+
+    Each directory in ``paths`` is expanded to its matching files
+    (sorted by name) and each is read individually — this is the way
+    to import a "one molecule per file" dataset, e.g. a directory
+    full of separate .mol2 files (MOL/MOL2 files hold exactly one
+    molecule each; there's no multi-record supplier for them the way
+    SDF has). Pass ``fmt`` to restrict a directory scan to just that
+    extension (e.g. ``fmt="mol2"`` to read every ``.mol2`` file in a
+    directory and ignore anything else there); omit it to pick up
+    every recognized structure extension.
+
+    A MOL/MOL2 file with no internal name falls back to its filename
+    (see :func:`_read_single_mol`), so a directory of
+    ``compound_001.mol2``, ``compound_002.mol2``, ... gets sensible
+    names automatically.
+    """
+    combined = MoleculeSet()
+    for raw_path in paths:
+        path = Path(raw_path)
+        if path.is_dir():
+            sub = _read_directory(
+                path, fmt=fmt, recursive=recursive,
+                smiles_column=smiles_column, name_column=name_column, id_column=id_column,
+            )
+        else:
+            sub = read_molecules(
+                path, fmt=fmt,
+                smiles_column=smiles_column, name_column=name_column, id_column=id_column,
+            )
+        for m in sub:
+            combined.add(m)
+    return combined
+
+
+def _read_directory(
+    dir_path: Path,
+    *,
+    fmt: str | None,
+    recursive: bool,
+    smiles_column: str,
+    name_column: str | None,
+    id_column: str | None,
+) -> MoleculeSet:
+    if fmt:
+        allowed = {fmt.lower().lstrip(".")}
+    else:
+        allowed = set(_SUPPORTED_STRUCTURE_FORMATS)
+    if "smiles" in allowed:
+        allowed.add("smi")
+
+    pattern = "**/*" if recursive else "*"
+    files = sorted(
+        f for f in dir_path.glob(pattern)
+        if f.is_file() and f.suffix.lstrip(".").lower() in allowed
+    )
+    if not files:
+        raise ChemExplorerIOError(
+            f"No recognized structure files found in {dir_path} "
+            f"(looked for extensions: {sorted(allowed)}"
+            f"{', recursively' if recursive else ''})."
+        )
+
+    combined = MoleculeSet()
+    for f in files:
+        sub = read_molecules(
+            f, smiles_column=smiles_column, name_column=name_column, id_column=id_column
+        )
+        for m in sub:
+            combined.add(m)
+    return combined
+
+
 def _read_smiles_file(path: Path) -> MoleculeSet:
-    """Read a .smi file: one molecule per line, ``SMILES [name]``."""
+    """Read a .smi file: one molecule per line, two whitespace-separated
+    fields where one is a SMILES string and the other an optional name.
+
+    Both common conventions are accepted and auto-detected per line:
+    ``SMILES name`` and ``name SMILES``. Detection tries the first
+    field as SMILES first; if that fails to parse and there's a second
+    field, it tries the second field as SMILES instead (i.e. treats
+    the line as ``name SMILES``). A line with only one field is always
+    treated as SMILES-only (no name).
+    """
     mset = MoleculeSet()
     with path.open() as fh:
         for lineno, line in enumerate(fh, start=1):
@@ -121,15 +214,34 @@ def _read_smiles_file(path: Path) -> MoleculeSet:
             if not line or line.startswith("#"):
                 continue
             parts = line.split(None, 1)
-            smiles = parts[0]
-            name = parts[1].strip() if len(parts) > 1 else None
+            smiles, name = _resolve_smiles_and_name(parts)
             mol = Chem.MolFromSmiles(smiles)
             if mol is None:
                 raise ChemExplorerIOError(
-                    f"{path}:{lineno}: could not parse SMILES '{smiles}'"
+                    f"{path}:{lineno}: could not parse SMILES (tried '{parts[0]}'"
+                    + (f" and '{parts[1].strip()}'" if len(parts) > 1 else "") + ")"
                 )
             mset.add(Molecule(mol=mol, name=name, source=str(path)))
     return mset
+
+
+def _resolve_smiles_and_name(parts: list[str]) -> tuple[str, str | None]:
+    """Given a .smi line's whitespace-split fields, decide which is the
+    SMILES and which is the name (see _read_smiles_file's docstring).
+    """
+    if len(parts) == 1:
+        return parts[0], None
+    first, second = parts[0], parts[1].strip()
+    with rdBase.BlockLogs():  # silence RDKit's parse-error logging for these trial parses
+        first_is_smiles = Chem.MolFromSmiles(first) is not None
+        second_is_smiles = Chem.MolFromSmiles(second) is not None
+    if first_is_smiles:
+        return first, second
+    if second_is_smiles:
+        return second, first
+    # neither parses; fall through to the SMILES-first convention so the
+    # caller's error message reports the field actually meant as SMILES
+    return first, second
 
 
 def _read_delimited(
@@ -217,7 +329,10 @@ def _read_single_mol(path: Path, loader) -> MoleculeSet:
     mol = loader(str(path))
     if mol is None:
         raise ChemExplorerIOError(f"{path}: could not be parsed")
-    name = mol.GetProp("_Name") if mol.HasProp("_Name") else path.stem
+    # MOL/MOL2 files commonly carry an empty (not absent) _Name header
+    # line, so HasProp alone isn't enough to decide there's a real name.
+    raw_name = mol.GetProp("_Name") if mol.HasProp("_Name") else ""
+    name = raw_name.strip() or path.stem
     mset = MoleculeSet()
     mset.add(Molecule(mol=mol, name=name, source=str(path)))
     return mset
