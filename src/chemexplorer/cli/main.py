@@ -21,6 +21,7 @@ import click
 from rdkit import Chem
 
 from chemexplorer.core.io import ChemExplorerIOError, read_molecules, read_molecules_from_paths, write_table, write_smiles
+from chemexplorer.core.molecule import MoleculeSet
 from chemexplorer.core.project import NoActiveProject, Project
 from chemexplorer.descriptors import (
     CORE_DESCRIPTORS,
@@ -72,10 +73,96 @@ from chemexplorer.scaffold import (
     annotate as annotate_scaffolds,
     unique_scaffolds,
 )
+from chemexplorer.report import ReportError, crosstab, write_crosstab_csv
 
 
 def _echo_error(message: str) -> None:
     click.secho(f"Error: {message}", fg="red", err=True)
+
+
+def _add_selection_options(f):
+    """Shared click options for non-destructively narrowing which
+    molecules a rendering/export command acts on — the same predicate
+    vocabulary as 'chem filter' (--name/--smiles/--smarts/--descriptor/
+    --tag/--metadata/--similar-to), applied in-memory without saving
+    anything back to the project. Lets you try several selections
+    (e.g. render one file per --tag value) without 'chem filter'
+    permanently replacing the project and needing a re-import to try
+    the next one.
+    """
+    options = [
+        click.option("--name", "select_name", default=None,
+                     help="Only include molecules whose name contains this (case-insensitive)."),
+        click.option("--smiles", "select_smiles", default=None,
+                     help="Only include the molecule with this exact SMILES."),
+        click.option("--smarts", "select_smarts", multiple=True,
+                     help="Only include molecules matching this SMARTS (repeatable; AND'ed)."),
+        click.option("--exclude-smarts", "select_exclude_smarts", multiple=True,
+                     help="Exclude molecules matching this SMARTS (repeatable; e.g. a structural alert)."),
+        click.option("--exclude-id", "select_exclude_ids", multiple=True,
+                     help="Exclude this exact molecule ID (repeatable)."),
+        click.option("--descriptor", "select_descriptor", multiple=True,
+                     help="Only include molecules matching this descriptor condition, "
+                          "e.g. 'MW<500' (repeatable; AND'ed)."),
+        click.option("--tag", "select_tag", multiple=True,
+                     help="Only include molecules matching this tag condition, e.g. 'chirality=L' "
+                          "or 'side_chain_topology!=bridged' (repeatable; AND'ed)."),
+        click.option("--metadata", "select_metadata", multiple=True,
+                     help="Only include molecules matching this metadata condition (repeatable; AND'ed)."),
+        click.option("--similar-to", "select_similar_to", default=None,
+                     help="Only include molecules similar to this query SMILES (needs --fp-key)."),
+        click.option("--fp-key", "select_fp_key", default=None,
+                     help="Fingerprint key to compare against for --similar-to."),
+        click.option("--threshold", "select_threshold", default=0.7, show_default=True,
+                     help="Similarity cutoff for --similar-to."),
+        click.option("--metric", "select_metric", default="tanimoto", show_default=True,
+                     type=click.Choice(["tanimoto", "dice"]), help="Similarity metric for --similar-to."),
+    ]
+    for option in reversed(options):
+        f = option(f)
+    return f
+
+
+def _apply_selection(mset: MoleculeSet, *, extra_ids: list[str] | None = None, **kwargs) -> MoleculeSet:
+    """Narrow ``mset`` by whichever ``select_*`` options
+    (:func:`_add_selection_options`) were actually given, without
+    saving anything back to the project. ``extra_ids`` folds in a
+    command's own ID-list option (e.g. draw grid's ``--ids``) as an
+    OR'd whitelist alongside the other AND'ed conditions. Returns
+    ``mset`` unchanged if nothing was specified.
+    """
+    name = kwargs.get("select_name")
+    smiles = kwargs.get("select_smiles")
+    smarts_patterns = kwargs.get("select_smarts") or ()
+    exclude_smarts_patterns = kwargs.get("select_exclude_smarts") or ()
+    exclude_ids = kwargs.get("select_exclude_ids") or ()
+    descriptor_exprs = kwargs.get("select_descriptor") or ()
+    tag_exprs = kwargs.get("select_tag") or ()
+    metadata_exprs = kwargs.get("select_metadata") or ()
+    similar_to = kwargs.get("select_similar_to")
+    fp_key = kwargs.get("select_fp_key")
+    threshold = kwargs.get("select_threshold", 0.7)
+    metric = kwargs.get("select_metric", "tanimoto")
+
+    has_any = any([
+        name, smiles, smarts_patterns, exclude_smarts_patterns, exclude_ids,
+        descriptor_exprs, tag_exprs, metadata_exprs, similar_to, fp_key, extra_ids,
+    ])
+    if not has_any:
+        return mset
+
+    predicate = build_predicate(
+        ids=list(extra_ids) if extra_ids else None,
+        exclude_ids=list(exclude_ids) or None,
+        name=name, smiles=smiles,
+        smarts_patterns=list(smarts_patterns) or None,
+        exclude_smarts_patterns=list(exclude_smarts_patterns) or None,
+        descriptor_exprs=list(descriptor_exprs) or None,
+        tag_exprs=list(tag_exprs) or None,
+        metadata_exprs=list(metadata_exprs) or None,
+        similar_to=similar_to, fp_key=fp_key, threshold=threshold, metric=metric,
+    )
+    return mset.filter(predicate)
 
 
 @click.group()
@@ -153,12 +240,25 @@ def import_cmd(input_paths: tuple[Path, ...], fmt: str | None, smiles_column: st
 @click.argument("output_file", type=click.Path(path_type=Path))
 @click.option("--format", "fmt", default=None,
               help="Output format override (csv/tsv/parquet/smi/sdf); inferred from extension if omitted.")
-def export_cmd(output_file: Path, fmt: str | None) -> None:
-    """Export the current project's molecules + data to OUTPUT_FILE."""
+@_add_selection_options
+def export_cmd(output_file: Path, fmt: str | None, **selection) -> None:
+    """Export the current project's molecules + data to OUTPUT_FILE.
+
+    Without any selection options, exports the whole project (as
+    always). With them (e.g. --tag "chirality=L"), exports only the
+    matching subset — without touching the project itself, so you can
+    export a different selection next time without re-importing.
+    """
     project = Project()
     try:
         mset = project.load()
     except NoActiveProject as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    try:
+        mset = _apply_selection(mset, **selection)
+    except FilterExpressionError as exc:
         _echo_error(str(exc))
         raise SystemExit(1)
 
@@ -178,7 +278,7 @@ def export_cmd(output_file: Path, fmt: str | None) -> None:
         _echo_error(str(exc))
         raise SystemExit(1)
 
-    project.log_command("export", {"output_file": str(output_file), "format": detected})
+    project.log_command("export", {"output_file": str(output_file), "format": detected, **selection})
     click.echo(f"Exported {len(mset)} molecule(s) to {output_file}.")
 
 
@@ -325,16 +425,23 @@ def fingerprint_cmd(fp_type: str, radius: int, n_bits: int, key: str | None) -> 
 
 @chem.command("filter")
 @click.option("--id", "ids", multiple=True, help="Match by exact molecule ID (repeatable; OR'd together).")
+@click.option("--exclude-id", "exclude_ids", multiple=True,
+              help="Exclude this exact molecule ID (repeatable; blacklist counterpart of --id).")
 @click.option("--name", default=None, help="Substring match against molecule name (case-insensitive).")
 @click.option("--smiles", default=None, help="Exact structure match (canonical SMILES equality).")
 @click.option("--smarts", "smarts_patterns", multiple=True, help="Substructure match (repeatable; AND'ed).")
+@click.option("--exclude-smarts", "exclude_smarts_patterns", multiple=True,
+              help="Exclude molecules matching this SMARTS (repeatable; e.g. a structural alert). "
+                   "Blacklist counterpart of --smarts.")
 @click.option("--descriptor", "descriptor_exprs", multiple=True,
               help="Descriptor condition, e.g. --descriptor 'MW<500' (repeatable; AND'ed). "
                    "Run 'chem descriptor' first.")
 @click.option("--tag", "tag_exprs", multiple=True,
-              help="Tag condition, e.g. --tag 'chirality=L' (repeatable; AND'ed).")
+              help="Tag condition, e.g. --tag 'chirality=L' or --tag 'side_chain_topology!=bridged' "
+                   "(repeatable; AND'ed).")
 @click.option("--metadata", "metadata_exprs", multiple=True,
-              help="Metadata condition, e.g. --metadata 'source=lib.csv' (repeatable; AND'ed).")
+              help="Metadata condition, e.g. --metadata 'source=lib.csv' or --metadata 'source!=lib.csv' "
+                   "(repeatable; AND'ed).")
 @click.option("--similar-to", default=None, help="Query SMILES for similarity search.")
 @click.option("--fp-key", default=None, help="Fingerprint key to compare against (see 'chem status'). "
                                               "Required with --similar-to.")
@@ -342,8 +449,9 @@ def fingerprint_cmd(fp_type: str, radius: int, n_bits: int, key: str | None) -> 
 @click.option("--metric", default="tanimoto", show_default=True,
               type=click.Choice(["tanimoto", "dice"]), help="Similarity metric.")
 @click.option("--dry-run", is_flag=True, help="Show the match count without modifying the project.")
-def filter_cmd(ids, name, smiles, smarts_patterns, descriptor_exprs, tag_exprs,
-                metadata_exprs, similar_to, fp_key, threshold, metric, dry_run) -> None:
+def filter_cmd(ids, exclude_ids, name, smiles, smarts_patterns, exclude_smarts_patterns,
+                descriptor_exprs, tag_exprs, metadata_exprs, similar_to, fp_key, threshold,
+                metric, dry_run) -> None:
     """Filter the current project down to molecules matching all given criteria."""
     project = Project()
     try:
@@ -355,9 +463,11 @@ def filter_cmd(ids, name, smiles, smarts_patterns, descriptor_exprs, tag_exprs,
     try:
         predicate = build_predicate(
             ids=list(ids) or None,
+            exclude_ids=list(exclude_ids) or None,
             name=name,
             smiles=smiles,
             smarts_patterns=list(smarts_patterns) or None,
+            exclude_smarts_patterns=list(exclude_smarts_patterns) or None,
             descriptor_exprs=list(descriptor_exprs) or None,
             tag_exprs=list(tag_exprs) or None,
             metadata_exprs=list(metadata_exprs) or None,
@@ -377,8 +487,9 @@ def filter_cmd(ids, name, smiles, smarts_patterns, descriptor_exprs, tag_exprs,
 
     project.save(matched)
     project.log_command("filter", {
-        "ids": list(ids), "name": name, "smiles": smiles,
-        "smarts": list(smarts_patterns), "descriptor": list(descriptor_exprs),
+        "ids": list(ids), "exclude_ids": list(exclude_ids), "name": name, "smiles": smiles,
+        "smarts": list(smarts_patterns), "exclude_smarts": list(exclude_smarts_patterns),
+        "descriptor": list(descriptor_exprs),
         "tag": list(tag_exprs), "metadata": list(metadata_exprs),
         "similar_to": similar_to, "fp_key": fp_key, "threshold": threshold, "metric": metric,
     })
@@ -439,6 +550,51 @@ def scaffold_cmd(generic: bool) -> None:
     click.echo("Top scaffolds:")
     for smiles, count, _ in unique_scaffolds(mset, use_generic=generic)[:5]:
         click.echo(f"  {count:>4}  {smiles or '(no ring system)'}")
+
+
+@chem.command("report")
+@click.option("--by", "dimensions", multiple=True, required=True,
+              help="Tag/descriptor/metadata name to group by (repeatable for a cross-tab, "
+                   "e.g. --by chirality --by backbone).")
+@click.option("--output", "output_path", type=click.Path(path_type=Path), default=None,
+              help="Also write the full table as CSV (one row per combination, plus a count column).")
+@click.option("--top", "top_n", default=20, show_default=True,
+              help="How many rows to print to the console (--output, if given, always has everything).")
+def report_cmd(dimensions: tuple[str, ...], output_path: Path | None, top_n: int) -> None:
+    """Cross-tabulate the current project by one or more tag/descriptor/
+    metadata dimensions, e.g.
+    'chem report --by chirality --by backbone --by alpha_substitution'.
+    """
+    project = Project()
+    try:
+        mset = project.load()
+    except NoActiveProject as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    try:
+        rows = crosstab(mset, list(dimensions))
+    except ReportError as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    header = " / ".join(dimensions)
+    click.echo(f"{header}  (total {len(mset)} molecule(s), {len(rows)} distinct combination(s))")
+    for values, count in rows[:top_n]:
+        label = " / ".join(str(v) if v != "" else "(none)" for v in values)
+        click.echo(f"  {count:>5}  {label}")
+    if len(rows) > top_n:
+        click.echo(f"  ... and {len(rows) - top_n} more combination(s); use --output for the full table.")
+
+    if output_path is not None:
+        write_crosstab_csv(output_path, list(dimensions), rows)
+
+    project.log_command("report", {
+        "dimensions": list(dimensions), "output": str(output_path) if output_path else None,
+        "top_n": top_n,
+    })
+    if output_path is not None:
+        click.echo(f"Wrote full table to {output_path}.")
 
 
 @chem.command("cluster")
@@ -612,18 +768,31 @@ def embed_cmd(method: str, fp_key: str | None, descriptor_names: str | None, per
 @click.option("--data-output", "data_output", type=click.Path(path_type=Path), default=None,
               help="Also write the plot's raw data (id, name, x, y, cluster_id, "
                    "cluster_representative) as CSV, to restyle/replot elsewhere.")
+@_add_selection_options
 def plot_cmd(output_file: Path, label: str, no_representatives: bool, representative_style: str,
              image_size: int, width: float, height: float, dpi: int, title: str | None,
-             data_output: Path | None) -> None:
+             data_output: Path | None, **selection) -> None:
     """Render the annotated chemical space plot (spec section 14) to
     OUTPUT_FILE (.svg/.png/.pdf). Requires 'chem embed' to have been
     run first; uses 'chem cluster' results (coloring + representative
     structure overlay) if present.
+
+    Without any selection option, plots every molecule in the
+    project. With one (e.g. --tag "chirality=L"), plots only the
+    matching subset — using their existing embed coordinates, without
+    touching the project — so you can compare different selections
+    without re-running 'chem embed'.
     """
     project = Project()
     try:
         mset = project.load()
     except NoActiveProject as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    try:
+        mset = _apply_selection(mset, **selection)
+    except FilterExpressionError as exc:
         _echo_error(str(exc))
         raise SystemExit(1)
 
@@ -648,7 +817,7 @@ def plot_cmd(output_file: Path, label: str, no_representatives: bool, representa
         "output_file": str(output_file), "label": label,
         "show_representatives": not no_representatives, "representative_style": representative_style,
         "image_size": image_size, "width": width, "height": height, "dpi": dpi, "title": title,
-        "data_output": str(data_output) if data_output else None,
+        "data_output": str(data_output) if data_output else None, **selection,
     })
     suffix = f" (data: {data_output})" if data_output else ""
     click.echo(f"Wrote annotated chemical space plot to {output_file}{suffix}.")
@@ -693,10 +862,19 @@ def draw_single_cmd(molecule_ref: str, output_file: Path, size: int) -> None:
 @click.option("--cell-size", default=200, show_default=True, help="Per-molecule cell size in pixels (square).")
 @click.option("--max", "max_mols", default=100, show_default=True,
               help="Safety cap on how many molecules to draw at once.")
+@_add_selection_options
 def draw_grid_cmd(output_file: Path, ids: str | None, legend: str, cols: int,
-                   cell_size: int, max_mols: int) -> None:
-    """Render a grid of molecules from the current project (or a subset
-    via --ids) to OUTPUT_FILE (.svg/.png/.pdf)."""
+                   cell_size: int, max_mols: int, **selection) -> None:
+    """Render a grid of molecules from the current project to OUTPUT_FILE
+    (.svg/.png/.pdf).
+
+    Without --ids or any selection option, draws the whole project.
+    --ids takes an explicit comma-separated ID list; the selection
+    options (--tag/--descriptor/--smarts/...) use the same predicate
+    vocabulary as 'chem filter', applied in-memory without touching
+    the project — so you can draw a different selection next time
+    without re-importing. Both can be combined (AND'ed).
+    """
     project = Project()
     try:
         mset = project.load()
@@ -704,19 +882,28 @@ def draw_grid_cmd(output_file: Path, ids: str | None, legend: str, cols: int,
         _echo_error(str(exc))
         raise SystemExit(1)
 
-    molecules = list(mset)
+    id_list = None
     if ids:
-        wanted = {i.strip() for i in ids.split(",")}
-        molecules = [m for m in molecules if m.id in wanted]
-        missing = wanted - {m.id for m in molecules}
+        id_list = [i.strip() for i in ids.split(",")]
+        missing = set(id_list) - {m.id for m in mset}
         if missing:
             _echo_error(f"ID(s) not found in project: {sorted(missing)}")
             raise SystemExit(1)
 
+    try:
+        molecules = list(_apply_selection(mset, extra_ids=id_list, **selection))
+    except FilterExpressionError as exc:
+        _echo_error(str(exc))
+        raise SystemExit(1)
+
+    if not molecules:
+        _echo_error("No molecules matched the given selection.")
+        raise SystemExit(1)
+
     if len(molecules) > max_mols:
         _echo_error(
             f"{len(molecules)} molecules would be drawn, above --max {max_mols}. "
-            f"Narrow with --ids, 'chem filter' first, or raise --max."
+            f"Narrow the selection, or raise --max."
         )
         raise SystemExit(1)
 
@@ -732,7 +919,7 @@ def draw_grid_cmd(output_file: Path, ids: str | None, legend: str, cols: int,
 
     project.log_command("draw grid", {
         "ids": ids, "legend": legend, "cols": cols, "cell_size": cell_size,
-        "max_mols": max_mols, "output_file": str(output_file),
+        "max_mols": max_mols, "output_file": str(output_file), **selection,
     })
     click.echo(f"Wrote a {len(molecules)}-molecule grid to {output_file}.")
 

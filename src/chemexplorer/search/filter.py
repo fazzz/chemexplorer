@@ -6,6 +6,13 @@ type is exposed as a small predicate-builder (``Molecule -> bool``);
 :func:`build_predicate` combines whichever ones the caller asked for
 into one predicate, which is what ``MoleculeSet.filter()`` expects.
 
+Tag and metadata expressions accept both ``=`` (exact match) and
+``!=`` (exact non-match), e.g. ``chirality=L`` or
+``side_chain_topology!=bridged``. ID and SMARTS also have blacklist
+counterparts (:func:`by_id_exclude`, :func:`by_smarts_exclude`) for
+excluding specific molecules or structural patterns — e.g. dropping
+molecules that match a structural alert.
+
 Combination rule: conditions from *different* categories are AND'ed
 together (a molecule must satisfy every category the caller
 specified). Within a category that accepts a list (``ids``,
@@ -57,6 +64,12 @@ def by_id(ids: list[str]) -> Predicate:
     return lambda m: m.id in id_set
 
 
+def by_id_exclude(ids: list[str]) -> Predicate:
+    """ID blacklist: match if the molecule's ID is *not* any of ``ids``."""
+    id_set = set(ids)
+    return lambda m: m.id not in id_set
+
+
 def by_name(substring: str, *, case_sensitive: bool = False) -> Predicate:
     """Name search: substring match against the molecule's name."""
     needle = substring if case_sensitive else substring.lower()
@@ -87,6 +100,18 @@ def by_smarts(pattern: str) -> Predicate:
     return lambda m: m.mol.HasSubstructMatch(query)
 
 
+def by_smarts_exclude(pattern: str) -> Predicate:
+    """SMARTS exclusion: match if the molecule does *not* contain this
+    substructure. Useful for structural-alert-style filters (e.g.
+    'chem filter --exclude-smarts "[N+](=O)[O-]"' to drop nitro-group-
+    containing molecules).
+    """
+    query = Chem.MolFromSmarts(pattern)
+    if query is None:
+        raise FilterExpressionError(f"Could not parse SMARTS pattern '{pattern}'")
+    return lambda m: not m.mol.HasSubstructMatch(query)
+
+
 def by_descriptor(expr: str) -> Predicate:
     """Descriptor search from an expression like 'MW<500' or 'TPSA<=140'.
 
@@ -112,14 +137,28 @@ def by_descriptor(expr: str) -> Predicate:
 
 
 def by_tag(expr: str) -> Predicate:
-    """Tag search from an expression like 'chirality=L' (exact string match)."""
-    name, value = _parse_equality(expr)
+    """Tag search from an expression like 'chirality=L' (exact match) or
+    'chirality!=L' (exact non-match). A molecule with no such tag at
+    all counts as not equal for '!=' (i.e. `None != value` is True) —
+    in practice this rarely matters since 'chem tag'/'chem scaffold'/
+    'chem cluster' set their tags on every molecule, but a project
+    filtered before tagging could see untagged molecules pass a '!='
+    check.
+    """
+    name, op, value = _parse_tag_expr(expr)
+    if op == "!=":
+        return lambda m: m.tags.get(name) != value
     return lambda m: m.tags.get(name) == value
 
 
 def by_metadata(expr: str) -> Predicate:
-    """Metadata search from an expression like 'source=library.csv' (exact match)."""
-    name, value = _parse_equality(expr)
+    """Metadata search from an expression like 'source=library.csv'
+    (exact match) or 'source!=library.csv' (exact non-match); see
+    :func:`by_tag`'s docstring for how a missing field is handled.
+    """
+    name, op, value = _parse_tag_expr(expr)
+    if op == "!=":
+        return lambda m: m.metadata.get(name) != value
     return lambda m: m.metadata.get(name) == value
 
 
@@ -171,9 +210,11 @@ def by_similarity(
 def build_predicate(
     *,
     ids: list[str] | None = None,
+    exclude_ids: list[str] | None = None,
     name: str | None = None,
     smiles: str | None = None,
     smarts_patterns: list[str] | None = None,
+    exclude_smarts_patterns: list[str] | None = None,
     descriptor_exprs: list[str] | None = None,
     tag_exprs: list[str] | None = None,
     metadata_exprs: list[str] | None = None,
@@ -183,20 +224,27 @@ def build_predicate(
     metric: str = "tanimoto",
 ) -> Predicate:
     """Build a single AND-combined predicate from whichever search types
-    the caller populates. Raises FilterExpressionError if ``similar_to``
-    is given without ``fp_key`` (or vice versa), or if nothing at all
-    is specified.
+    the caller populates. ``exclude_ids``/``exclude_smarts_patterns``
+    are the blacklist counterparts of ``ids``/``smarts_patterns`` — a
+    molecule must satisfy every inclusion criterion given AND avoid
+    every exclusion criterion given. Raises FilterExpressionError if
+    ``similar_to`` is given without ``fp_key`` (or vice versa), or if
+    nothing at all is specified.
     """
     predicates: list[Predicate] = []
 
     if ids:
         predicates.append(by_id(ids))
+    if exclude_ids:
+        predicates.append(by_id_exclude(exclude_ids))
     if name:
         predicates.append(by_name(name))
     if smiles:
         predicates.append(by_smiles(smiles))
     for pattern in smarts_patterns or []:
         predicates.append(by_smarts(pattern))
+    for pattern in exclude_smarts_patterns or []:
+        predicates.append(by_smarts_exclude(pattern))
     for expr in descriptor_exprs or []:
         predicates.append(by_descriptor(expr))
     for expr in tag_exprs or []:
@@ -242,17 +290,26 @@ def _parse_expr(expr: str) -> tuple[str, str, str]:
     return name, op, value
 
 
-def _parse_equality(expr: str) -> tuple[str, str]:
-    """Split 'chirality=L' into ('chirality', 'L')."""
-    if "=" not in expr:
+def _parse_tag_expr(expr: str) -> tuple[str, str, str]:
+    """Split 'chirality=L' into ('chirality', '=', 'L'), or
+    'chirality!=L' into ('chirality', '!=', 'L'). Checks '!=' first so
+    it isn't mis-tokenized as a bare '=' with a literal '!' stuck onto
+    the name or value.
+    """
+    if "!=" in expr:
+        name, value = expr.split("!=", 1)
+        op = "!="
+    elif "=" in expr:
+        name, value = expr.split("=", 1)
+        op = "="
+    else:
         raise FilterExpressionError(
-            f"Malformed expression '{expr}'. Expected 'key=value'."
+            f"Malformed expression '{expr}'. Expected 'key=value' or 'key!=value'."
         )
-    name, value = expr.split("=", 1)
     name, value = name.strip(), value.strip()
     if not name:
         raise FilterExpressionError(f"Malformed expression '{expr}'.")
-    return name, value
+    return name, op, value
 
 
 def _coerce_number(raw: str) -> float | int:

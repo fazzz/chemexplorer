@@ -78,8 +78,31 @@ def _argv_import(p: dict) -> list[str]:
     return argv
 
 
+def _argv_selection(p: dict) -> list[str]:
+    """Reconstruct the shared non-destructive selection flags
+    (chemexplorer.cli.main._add_selection_options) from a logged
+    command's params — used by export/draw-grid/plot, which all
+    accept an optional in-memory selection on top of their own work.
+    """
+    argv: list[str] = []
+    argv += _opt("name", p.get("select_name"))
+    argv += _opt("smiles", p.get("select_smiles"))
+    argv += _multi_opt("smarts", p.get("select_smarts"))
+    argv += _multi_opt("exclude-smarts", p.get("select_exclude_smarts"))
+    argv += _multi_opt("exclude-id", p.get("select_exclude_ids"))
+    argv += _multi_opt("descriptor", p.get("select_descriptor"))
+    argv += _multi_opt("tag", p.get("select_tag"))
+    argv += _multi_opt("metadata", p.get("select_metadata"))
+    if p.get("select_similar_to"):
+        argv += ["--similar-to", p["select_similar_to"]]
+        argv += _opt("fp-key", p.get("select_fp_key"))
+        argv += ["--threshold", str(p.get("select_threshold", 0.7))]
+        argv += ["--metric", str(p.get("select_metric", "tanimoto"))]
+    return argv
+
+
 def _argv_export(p: dict) -> list[str]:
-    return ["export", p["output_file"]] + _opt("format", p.get("format"))
+    return ["export", p["output_file"]] + _opt("format", p.get("format")) + _argv_selection(p)
 
 
 def _argv_descriptor(p: dict) -> list[str]:
@@ -104,9 +127,11 @@ def _argv_fingerprint(p: dict) -> list[str]:
 def _argv_filter(p: dict) -> list[str]:
     argv = ["filter"]
     argv += _multi_opt("id", p.get("ids"))
+    argv += _multi_opt("exclude-id", p.get("exclude_ids"))
     argv += _opt("name", p.get("name"))
     argv += _opt("smiles", p.get("smiles"))
     argv += _multi_opt("smarts", p.get("smarts"))
+    argv += _multi_opt("exclude-smarts", p.get("exclude_smarts"))
     argv += _multi_opt("descriptor", p.get("descriptor"))
     argv += _multi_opt("tag", p.get("tag"))
     argv += _multi_opt("metadata", p.get("metadata"))
@@ -156,6 +181,15 @@ def _argv_scaffold(p: dict) -> list[str]:
     return argv
 
 
+def _argv_report(p: dict) -> list[str]:
+    argv = ["report"]
+    for d in p.get("dimensions", []):
+        argv += ["--by", d]
+    argv += _opt("output", p.get("output"))
+    argv += ["--top", str(p.get("top_n", 20))]
+    return argv
+
+
 def _argv_draw_scaffolds(p: dict) -> list[str]:
     argv = ["draw", "scaffolds", p["output_file"], "--top", str(p["top_n"]),
             "--cols", str(p["cols"]), "--cell-size", str(p["cell_size"])]
@@ -193,6 +227,7 @@ def _argv_plot(p: dict) -> list[str]:
         argv += ["--no-representatives"]
     argv += _opt("title", p.get("title"))
     argv += _opt("data-output", p.get("data_output"))
+    argv += _argv_selection(p)
     return argv
 
 
@@ -205,6 +240,7 @@ def _argv_draw_grid(p: dict) -> list[str]:
             "--cols", str(p["cols"]), "--cell-size", str(p["cell_size"]),
             "--max", str(p["max_mols"])]
     argv += _opt("ids", p.get("ids"))
+    argv += _argv_selection(p)
     return argv
 
 
@@ -222,6 +258,7 @@ _ARGV_BUILDERS = {
     "filter": _argv_filter,
     "tag": _argv_tag,
     "scaffold": _argv_scaffold,
+    "report": _argv_report,
     "cluster": _argv_cluster,
     "diversity": _argv_diversity,
     "embed": _argv_embed,

@@ -53,6 +53,33 @@ def test_build_steps_export():
     assert steps[0].argv == ["export", "out.csv", "--format", "csv"]
 
 
+def test_build_steps_export_with_selection():
+    entries = [{"command": "export", "params": {
+        "output_file": "subset.csv", "format": "csv",
+        "select_tag": ["chirality=L"], "select_descriptor": ["MW<200"],
+        "select_name": None, "select_smiles": None, "select_smarts": [],
+        "select_metadata": [], "select_similar_to": None, "select_fp_key": None,
+        "select_threshold": 0.7, "select_metric": "tanimoto",
+    }}]
+    argv = build_steps(entries)[0].argv
+    assert "--tag" in argv and "chirality=L" in argv
+    assert "--descriptor" in argv and "MW<200" in argv
+
+
+def test_build_steps_export_selection_similarity():
+    entries = [{"command": "export", "params": {
+        "output_file": "similar.csv", "format": None,
+        "select_tag": [], "select_descriptor": [], "select_name": None,
+        "select_smiles": None, "select_smarts": [], "select_metadata": [],
+        "select_similar_to": "CCO", "select_fp_key": "Morgan_r2_2048",
+        "select_threshold": 0.8, "select_metric": "dice",
+    }}]
+    argv = build_steps(entries)[0].argv
+    assert "--similar-to" in argv and "CCO" in argv
+    assert "--fp-key" in argv and "Morgan_r2_2048" in argv
+    assert "--metric" in argv and "dice" in argv
+
+
 def test_build_steps_standardize_defaults():
     entries = [{"command": "standardize", "params": {
         "no_desalt": False, "no_normalize": False, "no_reionize": False,
@@ -111,6 +138,18 @@ def test_build_steps_filter_with_multi_options():
     assert argv.count("--smarts") == 1
     assert argv.count("--descriptor") == 2
     assert "chirality=L" in argv
+
+
+def test_build_steps_filter_with_exclusions():
+    entries = [{"command": "filter", "params": {
+        "ids": [], "exclude_ids": ["abc123"], "name": None, "smiles": None,
+        "smarts": [], "exclude_smarts": ["[N+](=O)[O-]"], "descriptor": [],
+        "tag": [], "metadata": [],
+        "similar_to": None, "fp_key": None, "threshold": 0.7, "metric": "tanimoto",
+    }}]
+    argv = build_steps(entries)[0].argv
+    assert "--exclude-id" in argv and "abc123" in argv
+    assert "--exclude-smarts" in argv and "[N+](=O)[O-]" in argv
 
 
 def test_build_steps_filter_similarity():
@@ -193,6 +232,21 @@ def test_build_steps_plot():
     assert "--data-output" in argv and "space_data.csv" in argv
 
 
+def test_build_steps_plot_with_selection():
+    entries = [{"command": "plot", "params": {
+        "output_file": "space.png", "label": "none", "show_representatives": True,
+        "representative_style": "overlay",
+        "image_size": 120, "width": 10.0, "height": 8.0, "dpi": 150, "title": None,
+        "data_output": None,
+        "select_tag": ["chirality=L"], "select_descriptor": [], "select_name": None,
+        "select_smiles": None, "select_smarts": [], "select_metadata": [],
+        "select_similar_to": None, "select_fp_key": None,
+        "select_threshold": 0.7, "select_metric": "tanimoto",
+    }}]
+    argv = build_steps(entries)[0].argv
+    assert "--tag" in argv and "chirality=L" in argv
+
+
 def test_build_steps_draw_single():
     entries = [{"command": "draw single", "params": {
         "ref": "benzene", "output_file": "mol.png", "size": 400,
@@ -212,6 +266,20 @@ def test_build_steps_draw_grid():
     assert "--ids" in argv and "id1,id2" in argv
 
 
+def test_build_steps_draw_grid_with_selection():
+    entries = [{"command": "draw grid", "params": {
+        "ids": None, "legend": "name", "cols": 4, "cell_size": 200,
+        "max_mols": 100, "output_file": "grid.png",
+        "select_tag": ["backbone=alpha"], "select_descriptor": [], "select_name": None,
+        "select_smiles": None, "select_smarts": [], "select_metadata": [],
+        "select_similar_to": None, "select_fp_key": None,
+        "select_threshold": 0.7, "select_metric": "tanimoto",
+    }}]
+    argv = build_steps(entries)[0].argv
+    assert "--tag" in argv and "backbone=alpha" in argv
+    assert "--ids" not in argv
+
+
 def test_build_steps_draw_representatives():
     entries = [{"command": "draw representatives", "params": {
         "legend": "cluster_id", "cols": 4, "cell_size": 200, "output_file": "reps.png",
@@ -228,6 +296,24 @@ def test_build_steps_scaffold():
     entries_generic = [{"command": "scaffold", "params": {"generic": True}}]
     steps_generic = build_steps(entries_generic)
     assert steps_generic[0].argv == ["scaffold", "--generic"]
+
+
+def test_build_steps_report():
+    entries = [{"command": "report", "params": {
+        "dimensions": ["chirality", "backbone"], "output": "report.csv", "top_n": 20,
+    }}]
+    argv = build_steps(entries)[0].argv
+    assert argv.count("--by") == 2
+    assert "chirality" in argv and "backbone" in argv
+    assert "--output" in argv and "report.csv" in argv
+
+
+def test_build_steps_report_no_output():
+    entries = [{"command": "report", "params": {
+        "dimensions": ["chirality"], "output": None, "top_n": 20,
+    }}]
+    argv = build_steps(entries)[0].argv
+    assert "--output" not in argv
 
 
 def test_build_steps_draw_scaffolds():

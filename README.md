@@ -6,9 +6,10 @@ for the full design.
 
 ## Status
 
-Every command and every spec section (1–16) is implemented, plus three
+Every command and every spec section (1–16) is implemented, plus four
 additions beyond the original spec: structure standardization,
-Murcko scaffold extraction, and diversity selection (see below).
+Murcko scaffold extraction, tag/descriptor cross-tabulation reporting,
+and diversity selection (see below).
 
 - **Core data model** (`chemexplorer.core.molecule`): `Molecule` (RDKit
   `Mol` + id/name/descriptors/fingerprints/tags/metadata) and
@@ -52,25 +53,62 @@ Murcko scaffold extraction, and diversity selection (see below).
 - **Search / filtering** (`chemexplorer.search`): all seven search
   types from spec section 6 — ID, name (substring), SMILES (exact),
   SMARTS (substructure), descriptor (`"MW<500"`-style expressions),
-  tag (`"chirality=L"`), metadata, and similarity (against a
+  tag/metadata (`"chirality=L"` or `"side_chain_topology!=bridged"` —
+  both `=` and `!=` accepted), and similarity (against a
   previously computed fingerprint, with type/radius/bits auto-inferred
-  from the fingerprint key name). Conditions across categories are
-  AND'ed; `--id` is OR'd internally as a whitelist.
+  from the fingerprint key name). ID and SMARTS also have blacklist
+  counterparts, `--exclude-id`/`--exclude-smarts` — handy for
+  structural-alert-style filters (`--exclude-smarts` for a pattern
+  you want to drop, alongside `--tag`/`--descriptor` for what you want
+  to keep). Conditions across categories are AND'ed; `--id` is OR'd
+  internally as a whitelist, `--exclude-id` similarly OR'd internally
+  as a blacklist.
   `chem filter --descriptor "MW<500" --tag "chirality=L" [--dry-run]`
   replaces the current project with the matching subset (or, with
   `--dry-run`, just reports the match count).
+  **`chem export`, `chem draw grid`, and `chem plot` accept this same
+  selection vocabulary directly** (`--tag`/`--descriptor`/`--smarts`/
+  `--name`/`--smiles`/`--metadata`/`--similar-to`, plus
+  `--exclude-smarts`/`--exclude-id`), applied in-memory without
+  touching the project — so you can render/export several different
+  selections back-to-back without `chem filter` permanently replacing
+  the project (and needing a re-import) between them.
+  ```
+  chem draw grid l_only.png --tag "chirality=L"
+  chem draw grid d_only.png --tag "chirality=D"   # same project, no re-import
+  chem export bridged.csv --tag "side_chain_topology=bridged"
+  chem plot l_only_space.png --tag "chirality=L"  # uses existing chem embed coordinates
+  ```
 - **Recognition** (`chemexplorer.recognition`): non-natural amino-acid
   tagging (spec section 7) via SMARTS-based rules — backbone length
   (alpha/beta/gamma, first matching N-...-C(=O)OH chain), CIP (R/S)
   plus a D/L heuristic at the alpha carbon (with the classic cysteine
   sulfur-priority exception handled), nitrogen substitution
-  (primary/secondary/n_methyl/n,n_substitution), side-chain character
+  (primary/secondary/n_methyl/n,n_substitution, plus a boolean
+  `n_substituted` convenience tag), alpha-carbon substitution count
+  (`alpha_substitution`: 0 glycine-type / 1 normal / 2 Aib-type,
+  derived from Ca's hydrogen count — robust even for a ring fused
+  directly at Ca), side-chain topology (`side_chain_topology`:
+  `open_chain` / `self_contained_ring` — a ring touching the backbone
+  only at Ca, e.g. phenylalanine or a Ca-fused ring / `bridged` — the
+  side chain reconnects to a *different* backbone atom, e.g. proline's
+  ring also bonding to the backbone nitrogen), side-chain character
   (aromatic/acidic/basic/sulfur/halogenated/ring), and functional
   groups (amide/ester/carbamate/urea/sulfonamide). Verified against
   PubChem reference SMILES for known natural amino acids. Documented
   heuristic limitations are in the module docstring — this isn't a
   full stereochemistry engine. `chem tag` writes these into each
   molecule's tags, ready for `chem filter --tag "chirality=L"`.
+- **Reporting** (`chemexplorer.report`; not part of the original spec,
+  added afterward): `chem tag`/`chem cluster`/`chem scaffold` each
+  print their own single-dimension summary; `chem report` generalizes
+  that into an arbitrary N-dimensional cross-tab over any combination
+  of tags, descriptors, or metadata fields, sorted by descending
+  count and optionally written out as a full CSV.
+  ```
+  chem report --by chirality --by backbone --by alpha_substitution \
+              --by side_chain_topology --by n_substituted --output report.csv
+  ```
 - **Scaffold extraction** (`chemexplorer.scaffold`; not part of the
   original spec, added afterward): Bemis-Murcko scaffolds (rings +
   linkers, side chains stripped) and generic (skeleton-only,
@@ -202,9 +240,10 @@ Murcko scaffold extraction, and diversity selection (see below).
   chem replay --into /path/to/fresh/project
   ```
 - **CLI** (`chem`, via `click`): every command from the spec, plus
-  `standardize`, `scaffold`, and `diversity` — `import`, `export`,
-  `status`, `standardize`, `descriptor`, `fingerprint`, `filter`,
-  `tag`, `scaffold`, `cluster`, `diversity`, `embed`, `plot`, `draw`
+  `standardize`, `scaffold`, `report`, and `diversity` — `import`,
+  `export`, `status`, `standardize`, `descriptor`, `fingerprint`,
+  `filter`, `tag`, `scaffold`, `report`, `cluster`, `diversity`,
+  `embed`, `plot`, `draw`
   (`single`/`grid`/`representatives`/`scaffolds`), `view`, `replay`.
 
 ## Install
@@ -251,6 +290,8 @@ src/chemexplorer/
 │   └── amino_acid.py
 ├── scaffold/
 │   └── murcko.py       # Bemis-Murcko + generic scaffold extraction
+├── report/
+│   └── summarize.py    # chem report: N-dimensional tag/descriptor cross-tab
 ├── clustering/
 │   └── cluster.py
 ├── diversity/

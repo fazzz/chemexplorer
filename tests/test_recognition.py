@@ -14,6 +14,9 @@ L_LYSINE = "C(CCN)C[C@@H](C(=O)O)N"     # CID 5962, extra side-chain amine -> ba
 N_METHYL_L_ALANINE = "C[C@@H](C(=O)O)NC"  # sarcosine-like N-methylation on alanine backbone
 BETA_ALANINE = "C(CN)C(=O)O"            # CID 239, beta-amino acid, achiral
 GABA = "NCCCC(=O)O"                     # CID 119, gamma-aminobutyric acid
+L_PROLINE = "C1C[C@H](NC1)C(=O)O"       # CID 145742, ring bonds back to backbone N -> bridged
+ACC = "NC1(C(=O)O)CC1"                  # 1-aminocyclopropanecarboxylic acid, ring fused at Ca
+AIB = "CC(C)(N)C(=O)O"                  # alpha-aminoisobutyric acid, two methyls on Ca, no H
 
 
 def mol_from(smiles: str) -> Chem.Mol:
@@ -202,3 +205,100 @@ def test_annotate_no_overwrite_keeps_existing_value():
     mset = MoleculeSet([m])
     annotate(mset, overwrite=False)
     assert mset[0].tags["chirality"] == "manually_set"
+
+
+# ---------------------------------------------------------------------------
+# Alpha-carbon substitution count
+# ---------------------------------------------------------------------------
+
+
+def test_glycine_is_unsubstituted():
+    tags = recognize(mol_from(GLYCINE))
+    assert tags["alpha_substitution"] == "0"
+
+
+def test_alanine_is_monosubstituted():
+    tags = recognize(mol_from(L_ALANINE))
+    assert tags["alpha_substitution"] == "1"
+
+
+def test_aib_is_disubstituted():
+    tags = recognize(mol_from(AIB))
+    assert tags["alpha_substitution"] == "2"
+
+
+def test_acc_spiro_ring_is_disubstituted():
+    # a ring fused directly at Ca uses both remaining valences, same as
+    # two separate substituents would
+    tags = recognize(mol_from(ACC))
+    assert tags["alpha_substitution"] == "2"
+
+
+def test_no_backbone_alpha_substitution_is_none():
+    tags = recognize(mol_from("CCO"))
+    assert tags["alpha_substitution"] == "none"
+
+
+# ---------------------------------------------------------------------------
+# Side-chain topology
+# ---------------------------------------------------------------------------
+
+
+def test_glycine_topology_is_none():
+    tags = recognize(mol_from(GLYCINE))
+    assert tags["side_chain_topology"] == "none"
+
+
+def test_alanine_topology_is_open_chain():
+    tags = recognize(mol_from(L_ALANINE))
+    assert tags["side_chain_topology"] == "open_chain"
+
+
+def test_phenylalanine_topology_is_self_contained_ring():
+    tags = recognize(mol_from(L_PHENYLALANINE))
+    assert tags["side_chain_topology"] == "self_contained_ring"
+
+
+def test_proline_topology_is_bridged():
+    # proline's ring bonds back to the backbone nitrogen, not just Ca
+    tags = recognize(mol_from(L_PROLINE))
+    assert tags["side_chain_topology"] == "bridged"
+
+
+def test_acc_spiro_ring_is_self_contained():
+    # ring fused AT Ca only touches the backbone at Ca itself, unlike
+    # proline's ring which also touches the backbone nitrogen
+    tags = recognize(mol_from(ACC))
+    assert tags["side_chain_topology"] == "self_contained_ring"
+
+
+def test_aib_two_open_chain_substituents_is_open_chain():
+    tags = recognize(mol_from(AIB))
+    assert tags["side_chain_topology"] == "open_chain"
+
+
+def test_no_backbone_topology_is_none():
+    tags = recognize(mol_from("CCO"))
+    assert tags["side_chain_topology"] == "none"
+
+
+# ---------------------------------------------------------------------------
+# n_substituted convenience tag
+# ---------------------------------------------------------------------------
+
+
+def test_primary_amine_not_n_substituted():
+    tags = recognize(mol_from(L_ALANINE))
+    assert tags["n_substituted"] == "false"
+
+
+def test_n_methyl_is_n_substituted():
+    tags = recognize(mol_from(N_METHYL_L_ALANINE))
+    assert tags["n_substituted"] == "true"
+
+
+def test_proline_secondary_amine_is_n_substituted():
+    # proline's backbone nitrogen is part of the ring (secondary amine)
+    tags = recognize(mol_from(L_PROLINE))
+    assert tags["nitrogen"] == "secondary"
+    assert tags["n_substituted"] == "true"

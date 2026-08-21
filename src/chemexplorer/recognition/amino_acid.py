@@ -2,11 +2,12 @@
 
 Given a molecule, :func:`recognize` returns a dict of string-valued
 tags describing its amino-acid-like structure: backbone length
-(alpha/beta/gamma), stereochemistry (CIP + a D/L heuristic),
-nitrogen substitution pattern, side-chain character, and presence of
-common functional groups. :func:`annotate` runs this over a whole
-MoleculeSet and stores the results in each ``Molecule.tags``, so they
-become filterable via ``chem filter --tag "..."`` (spec section 6).
+(alpha/beta/gamma), stereochemistry (CIP + a D/L heuristic), nitrogen
+substitution pattern, alpha-carbon substitution count and side-chain
+topology, side-chain character, and presence of common functional
+groups. :func:`annotate` runs this over a whole MoleculeSet and stores
+the results in each ``Molecule.tags``, so they become filterable via
+``chem filter --tag "..."`` (spec section 6).
 
 All tag values are strings (including booleans, stored as
 ``"true"``/``"false"``) so they compare cleanly with
@@ -34,6 +35,18 @@ full stereochemistry engine):
 - Functional-group flags (amide/ester/carbamate/urea/sulfonamide) are
   also whole-molecule; a molecule with a protecting group (e.g. an
   Fmoc carbamate) will correctly show `has_carbamate=true`.
+- `alpha_substitution` counts non-H substituents on the alpha carbon
+  (0/1/2), derived from its hydrogen count — robust even for a ring
+  fused directly at Ca (e.g. 1-aminocyclopropanecarboxylic acid),
+  which correctly counts as 2. `side_chain_topology` classifies what's
+  attached: `'open_chain'`, `'self_contained_ring'` (a ring that only
+  touches the backbone at Ca, e.g. phenylalanine or a Ca-fused ring),
+  or `'bridged'` (the side chain reconnects to a *different* backbone
+  atom, e.g. proline's ring also bonding to the backbone nitrogen —
+  callers generally want to treat this as its own category rather
+  than force it into open/self-contained). With two substituents
+  (`alpha_substitution == 2`), each is classified independently and
+  the more complex result wins (bridged > ring > open chain).
 """
 
 from __future__ import annotations
@@ -124,7 +137,11 @@ def _classify_nitrogen(mol: Mol, n_idx: int) -> dict[str, str]:
     else:
         nitrogen_type = "n,n_substitution"
 
-    return {"nitrogen": nitrogen_type, "n_methyl": str(is_n_methyl).lower()}
+    return {
+        "nitrogen": nitrogen_type,
+        "n_methyl": str(is_n_methyl).lower(),
+        "n_substituted": str(nitrogen_type != "primary").lower(),
+    }
 
 
 def _side_chain_root_atoms(mol: Mol, alpha_c_idx: int, backbone_atoms: set[int]):
@@ -192,6 +209,111 @@ def _classify_chirality(
     return {"cip": cip, "chirality": dl_map[cip]}
 
 
+def _alpha_substitution_count(mol: Mol, alpha_c_idx: int) -> int:
+    """Number of non-hydrogen substituents on the alpha carbon beyond
+    its two backbone bonds (to N and to the carboxyl carbon): 0 for a
+    glycine-type alpha carbon (no side chain, 2 H's), 1 for a normal
+    amino acid (one side chain, 1 H), 2 for an Aib-type alpha carbon
+    (fully substituted, no H — whether via two separate substituents
+    or a ring closing both remaining valences).
+    """
+    alpha_atom = mol.GetAtomWithIdx(alpha_c_idx)
+    return max(0, min(2, 2 - alpha_atom.GetTotalNumHs()))
+
+
+def _alpha_side_chain_components(
+    mol: Mol, alpha_c_idx: int, backbone_atoms: set[int]
+) -> list[set[int]]:
+    """Connected components of non-backbone, non-H atoms attached to the
+    alpha carbon — each substituent group hanging off Ca. A ring fused
+    directly at the alpha carbon (e.g. 1-aminocyclopropanecarboxylic
+    acid) naturally merges into one component, since both ring atoms
+    are reachable from each other without passing back through a
+    backbone atom.
+    """
+    roots = _side_chain_root_atoms(mol, alpha_c_idx, backbone_atoms)
+    components: list[set[int]] = []
+    seen: set[int] = set()
+    for root in roots:
+        if root.GetIdx() in seen:
+            continue
+        component: set[int] = set()
+        frontier = [root.GetIdx()]
+        while frontier:
+            idx = frontier.pop()
+            if idx in component or idx in backbone_atoms:
+                continue
+            component.add(idx)
+            for nbr in mol.GetAtomWithIdx(idx).GetNeighbors():
+                if nbr.GetAtomicNum() > 1 and nbr.GetIdx() not in component:
+                    frontier.append(nbr.GetIdx())
+        seen |= component
+        components.append(component)
+    return components
+
+
+def _component_touches_other_backbone(
+    mol: Mol, component: set[int], alpha_c_idx: int, backbone_atoms: set[int]
+) -> bool:
+    """Does any atom in this side-chain component bond directly to a
+    backbone atom other than the alpha carbon itself? (E.g. proline:
+    the ring's far carbon bonds back to the backbone nitrogen.)
+    """
+    for idx in component:
+        for nbr in mol.GetAtomWithIdx(idx).GetNeighbors():
+            if nbr.GetIdx() in backbone_atoms and nbr.GetIdx() != alpha_c_idx:
+                return True
+    return False
+
+
+def _component_has_ring(mol: Mol, component: set[int], alpha_c_idx: int) -> bool:
+    """Does this side-chain component contain a complete ring? The
+    alpha carbon itself is allowed as an honorary member, so a ring
+    fused directly at Ca (spiro at the attachment point) still counts
+    as self-contained rather than needing the ring to exclude Ca.
+    """
+    allowed = component | {alpha_c_idx}
+    ring_info = mol.GetRingInfo()
+    return any(set(ring_atoms).issubset(allowed) for ring_atoms in ring_info.AtomRings())
+
+
+def _classify_side_chain_topology(mol: Mol, alpha_c_idx: int, backbone_atoms: set[int]) -> str:
+    """Classify the alpha carbon's side chain(s) as:
+
+    - ``'none'`` — no side chain (glycine-type).
+    - ``'open_chain'`` — acyclic side chain(s).
+    - ``'self_contained_ring'`` — side chain contains a ring that only
+      touches the backbone at the alpha carbon (e.g. phenylalanine's
+      phenyl ring, or a ring fused directly at Ca).
+    - ``'bridged'`` — the side chain reconnects to a *different*
+      backbone atom (e.g. proline, where the ring also bonds to the
+      backbone nitrogen), forming a ring across the backbone itself.
+      Callers generally want to treat/report this as its own excluded
+      category rather than force it into open/self-contained.
+
+    With two separate substituents (Aib-type, alpha_substitution == 2),
+    each is checked independently; the "worst" classification wins
+    (bridged > self-contained ring > open chain).
+    """
+    components = _alpha_side_chain_components(mol, alpha_c_idx, backbone_atoms)
+    if not components:
+        return "none"
+
+    any_bridged = False
+    any_ring = False
+    for component in components:
+        if _component_touches_other_backbone(mol, component, alpha_c_idx, backbone_atoms):
+            any_bridged = True
+        elif _component_has_ring(mol, component, alpha_c_idx):
+            any_ring = True
+
+    if any_bridged:
+        return "bridged"
+    if any_ring:
+        return "self_contained_ring"
+    return "open_chain"
+
+
 def _side_chain_flags(mol: Mol, backbone: dict[str, object] | None) -> dict[str, str]:
     """Whole-molecule structural flags (see module docstring for scope)."""
     n_carboxylic = len(mol.GetSubstructMatches(_CARBOXYLIC_ACID_PATTERN))
@@ -236,10 +358,17 @@ def recognize(mol: Mol) -> dict[str, str]:
     if backbone is not None:
         tags.update(_classify_nitrogen(mol, backbone["n_idx"]))
         tags.update(_classify_chirality(mol, backbone["alpha_c_idx"], backbone["backbone_atoms"]))
+        tags["alpha_substitution"] = str(
+            _alpha_substitution_count(mol, backbone["alpha_c_idx"])
+        )
+        tags["side_chain_topology"] = _classify_side_chain_topology(
+            mol, backbone["alpha_c_idx"], backbone["backbone_atoms"]
+        )
     else:
         tags.update({
-            "nitrogen": "none", "n_methyl": "false",
+            "nitrogen": "none", "n_methyl": "false", "n_substituted": "false",
             "cip": "undefined", "chirality": "undefined",
+            "alpha_substitution": "none", "side_chain_topology": "none",
         })
 
     tags.update(_side_chain_flags(mol, backbone))
