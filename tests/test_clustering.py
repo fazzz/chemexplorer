@@ -69,6 +69,7 @@ def test_butina_missing_fingerprint_raises():
 
 
 def test_hierarchical_n_clusters(two_group_set):
+    pytest.importorskip("scipy", reason="hierarchical clustering needs the 'cluster' extra")
     n_found = cluster_hierarchical(two_group_set, "Morgan_r2_1024", n_clusters=2)
     assert n_found == 2
     ids = set(_cluster_ids(two_group_set))
@@ -76,6 +77,7 @@ def test_hierarchical_n_clusters(two_group_set):
 
 
 def test_hierarchical_distance_threshold(two_group_set):
+    pytest.importorskip("scipy", reason="hierarchical clustering needs the 'cluster' extra")
     n_found = cluster_hierarchical(two_group_set, "Morgan_r2_1024", distance_threshold=0.5)
     assert n_found >= 1
     for m in two_group_set:
@@ -83,6 +85,7 @@ def test_hierarchical_distance_threshold(two_group_set):
 
 
 def test_hierarchical_requires_exactly_one_criterion(two_group_set):
+    pytest.importorskip("scipy", reason="hierarchical clustering needs the 'cluster' extra")
     with pytest.raises(ClusteringError):
         cluster_hierarchical(two_group_set, "Morgan_r2_1024")
     with pytest.raises(ClusteringError):
@@ -97,6 +100,7 @@ def test_hierarchical_requires_exactly_one_criterion(two_group_set):
 
 
 def test_hdbscan_runs_and_tags(two_group_set):
+    pytest.importorskip("sklearn", reason="HDBSCAN needs the 'cluster' extra")
     cluster_hdbscan(two_group_set, "Morgan_r2_1024", min_cluster_size=2)
     for m in two_group_set:
         assert m.tags["cluster_method"] == "hdbscan"
@@ -104,6 +108,7 @@ def test_hdbscan_runs_and_tags(two_group_set):
 
 
 def test_hdbscan_noise_points_never_representative():
+    pytest.importorskip("sklearn", reason="HDBSCAN needs the 'cluster' extra")
     # A single outlier molecule far from everything else, small
     # min_cluster_size so the rest still forms a cluster.
     mset = MoleculeSet(

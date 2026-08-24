@@ -3,6 +3,8 @@ import csv
 import pytest
 from rdkit import Chem
 
+pytest.importorskip("sklearn", reason="PCA/t-SNE need the 'cluster' or 'embed' extra")
+
 from chemexplorer.core.molecule import Molecule, MoleculeSet
 from chemexplorer.descriptors import annotate as annotate_descriptors
 from chemexplorer.fingerprints import annotate as annotate_fingerprints
@@ -100,6 +102,7 @@ def test_tsne_runs_with_small_dataset(fp_set):
 
 
 def test_umap_runs_with_small_dataset(fp_set):
+    pytest.importorskip("umap", reason="needs the 'embed' extra (umap-learn)")
     embed_umap(fp_set, fp_key="Morgan_r2_256", n_neighbors=15)
     for m in fp_set:
         assert m.tags["space_method"] == "umap"

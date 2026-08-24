@@ -33,6 +33,8 @@ def sample_set() -> MoleculeSet:
 
 @pytest.mark.parametrize("ext", ["svg", "png", "pdf"])
 def test_draw_single_all_formats(tmp_path, ext):
+    if ext == "pdf":
+        pytest.importorskip("cairosvg", reason="PDF output needs the 'viz' extra")
     mol = Chem.MolFromSmiles("c1ccccc1")
     out = tmp_path / f"mol.{ext}"
     draw_single(mol, out)
@@ -53,6 +55,8 @@ def test_draw_single_unsupported_format_raises(tmp_path):
 
 @pytest.mark.parametrize("ext", ["svg", "png", "pdf"])
 def test_draw_grid_all_formats(tmp_path, ext):
+    if ext == "pdf":
+        pytest.importorskip("cairosvg", reason="PDF output needs the 'viz' extra")
     mols = [Chem.MolFromSmiles(s) for s in SMILES_LIST]
     out = tmp_path / f"grid.{ext}"
     draw_grid(mols, out, legends=NAMES, mols_per_row=2)

@@ -3,6 +3,9 @@ import csv
 import pytest
 from rdkit import Chem
 
+pytest.importorskip("matplotlib", reason="chem plot needs the 'viz' extra")
+pytest.importorskip("sklearn", reason="embed_pca (used to set up these tests) needs the 'cluster' or 'embed' extra")
+
 from chemexplorer.clustering import cluster_butina
 from chemexplorer.core.molecule import Molecule, MoleculeSet
 from chemexplorer.fingerprints import annotate as annotate_fingerprints
